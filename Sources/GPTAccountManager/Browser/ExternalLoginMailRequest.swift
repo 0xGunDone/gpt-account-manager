@@ -100,7 +100,7 @@ final class ExternalLoginMailRequest {
         switchedFromEmail = true
     }
 
-    func submit(in session: BrowserSession, state: RegistrationForm.State) async throws -> Bool {
+    func submit(in session: BrowserSession, state: RegistrationForm.State, preferPassword: Bool = false) async throws -> Bool {
         try checkCancellation(in: session)
         guard !handledChallenge else { throw ExternalLoginMailError.submissionUnconfirmed }
         guard let request else { throw ExternalLoginMailError.baselineUnavailable }
@@ -123,6 +123,7 @@ final class ExternalLoginMailRequest {
             try self.checkCancellation(in: session)
             guard session.webView.url == pageURL, !session.webView.isLoading else { return false }
             do {
+                if preferPassword, try await RegistrationForm.selectPasswordLogin(in: session, click: false) { return false }
                 return try await RegistrationForm.externalEmailCodeScreenMatches(
                     in: session, expectedEmail: self.email, pageURL: pageURL, token: token)
             } catch {

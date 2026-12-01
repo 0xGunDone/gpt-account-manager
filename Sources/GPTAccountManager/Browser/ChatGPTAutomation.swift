@@ -1054,7 +1054,8 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
             }
         }
 
-        switch await signIn(account: account, secret: account.totpSecret, in: session) {
+        defer { session.setOperationMessage(nil) }
+        switch await signIn(account: account, secret: account.totpSecret, in: session, subscriptionCheck: true) {
         case .success(let snapshot, _):
             return await verifiedSubscription(
                 snapshot,
@@ -2687,12 +2688,13 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         automaticallyWaitForTransitions: Bool = false,
         continueWaitingOnTimeout: Bool = false,
         humanChallengeTimeoutSeconds: Int = 300,
+        subscriptionCheck: Bool = false,
         registrationProfileHandler: (@MainActor (BrowserSession) async throws -> Bool)? = nil,
         beforePasswordSubmission: (@MainActor (BrowserSession) async throws -> Void)? = nil,
         emailCodeHandler: (@MainActor (BrowserSession) async throws -> Bool)? = nil
     ) async -> SignInResult {
         let externalMail = emailCodeHandler == nil ? externalLoginMail(for: account, in: session) : nil
-        let automaticallyWaitForTransitions = automaticallyWaitForTransitions || externalMail != nil || waitForManualFactor
+        let automaticallyWaitForTransitions = automaticallyWaitForTransitions || externalMail != nil || waitForManualFactor || subscriptionCheck
         let clock = ContinuousClock()
         var deadline = clock.now.advanced(by: .seconds(loginTimeoutSeconds))
         var limit = clock.now.advanced(by: .seconds(loginTimeoutSeconds + humanChallengeTimeoutSeconds))
@@ -2700,6 +2702,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         let generation = session.cancellationGeneration
         var waitingForHuman = false
         var waitingForManualFactor = false
+        var waitingForCheckPassword = false
         let passwordLoginRequest = passwordEmailRequests[ObjectIdentifier(session)]
         var submittedStages = passwordLoginRequest?.submittedLoginStages ?? []
         var preparedPasswordStages: Set<String> = []
@@ -2858,6 +2861,13 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 let pageURL = session.webView.url
                 let path = pageURL?.path.lowercased() ?? ""
                 let stage = "\(pageURL?.host ?? "")\(pageURL?.path ?? "")"
+                let checkPasswordPage = subscriptionCheck && pageURL?.host?.lowercased() == "auth.openai.com" &&
+                    path == "/log-in/password"
+                if checkPasswordPage, waitingForCheckPassword {
+                    waitingForCheckPassword = false
+                    externalMail?.switchedToPassword()
+                    session.setOperationMessage("Вводится сохранённый пароль…")
+                }
                 if let registrationProfileHandler,
                    recoveryPageURL?.host?.lowercased() == "auth.openai.com",
                    recoveryPageURL?.path == "/about-you" {
@@ -2892,6 +2902,18 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                         continue
                     }
                     let emailState = try await RegistrationForm.inspect(in: session)
+                    guard !subscriptionCheck || session.webView.url == pageURL else { continue }
+                    if subscriptionCheck, !proof.passwordSubmitted, !account.password.isEmpty {
+                        if externalMail == nil {
+                            if !waitingForCheckPassword {
+                                session.setOperationMessage("Ожидается выбор входа с паролем или подтверждение кода из почты…")
+                                waitingForCheckPassword = true
+                            }
+                            try await Task.sleep(for: .milliseconds(250))
+                            continue
+                        }
+                        waitingForCheckPassword = true
+                    }
                     if automaticallyWaitForTransitions, emailState.kind == .unknown {
                         try await Task.sleep(for: .milliseconds(250))
                         continue
@@ -2902,7 +2924,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                     }
                     if emailState.kind == .emailCode, externalMail != nil || emailCodeHandler != nil {
                         let submitted = if let externalMail {
-                            try await externalMail.submit(in: session, state: emailState)
+                            try await externalMail.submit(in: session, state: emailState, preferPassword: waitingForCheckPassword)
                         } else {
                             try await emailCodeHandler?(session) == true
                         }
@@ -2953,7 +2975,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 let externalEmailRoute = (pageURL?.host?.lowercased() == "auth.openai.com" && ["/", "/log-in", "/log-in-or-create-account"].contains(path)) ||
                     (pageURL?.host?.lowercased() == "chatgpt.com" && ["", "/", "/auth/login"].contains(path))
                 let emailResult: FormResult
-                if !recoveryAllowsEmail || (externalMail != nil && !externalEmailRoute) ||
+                if checkPasswordPage || !recoveryAllowsEmail || (externalMail != nil && !externalEmailRoute) ||
                     (automaticallyWaitForTransitions && submittedStages.contains(stage + ":email")) {
                     emailResult = .notFound
                 } else {
@@ -3013,7 +3035,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                     await waitAfterSubmission(in: session)
                     continue
                 }
-                if emailResult == .notFound,
+                if !checkPasswordPage, emailResult == .notFound,
                    !automaticallyWaitForTransitions || !submittedStages.contains(stage + ":login") {
                     let login = try await clickUniqueControl(
                         labels: loginLabels,
@@ -3034,10 +3056,14 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 }
 
                 let passwordResult: FormResult
+                if checkPasswordPage && account.password.isEmpty {
+                    return .manual("OpenAI запрашивает пароль, но в аккаунте он не сохранён.", proof)
+                }
                 if automaticallyWaitForTransitions && submittedStages.contains(stage + ":password") {
                     passwordResult = .notFound
-                } else if (requireExplicitProof || isRegistrationRecovery || canTryStoredRecoveryOTP || passwordLoginRequest != nil || externalMail != nil) && (session.webView.url?.host?.lowercased() != "auth.openai.com" ||
-                    session.webView.url?.path.lowercased() != "/log-in/password") {
+                } else if (subscriptionCheck && !checkPasswordPage) ||
+                    ((requireExplicitProof || isRegistrationRecovery || canTryStoredRecoveryOTP || passwordLoginRequest != nil || externalMail != nil) && (session.webView.url?.host?.lowercased() != "auth.openai.com" ||
+                    session.webView.url?.path.lowercased() != "/log-in/password")) {
                     passwordResult = .notFound
                 } else {
                     let passwordPageURL = session.webView.url
@@ -3065,8 +3091,10 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                     ) {
                         try await fillAndSubmit(
                             selectors: passwordSelectors, value: account.password, context: .authentication, in: session,
-                            expectedPageURL: canTryStoredRecoveryOTP || passwordLoginRequest != nil || beforePasswordSubmission != nil || externalMail != nil ? passwordPageURL : recoveryPageURL,
-                            expectedEmail: isRegistrationRecovery || canTryStoredRecoveryOTP || passwordLoginRequest != nil || beforePasswordSubmission != nil || externalMail != nil ? account.email : nil)
+                            expectedPageURL: checkPasswordPage ? passwordPageURL :
+                                (canTryStoredRecoveryOTP || passwordLoginRequest != nil || beforePasswordSubmission != nil || externalMail != nil ? passwordPageURL : recoveryPageURL),
+                            expectedEmail: checkPasswordPage || isRegistrationRecovery || canTryStoredRecoveryOTP || passwordLoginRequest != nil || beforePasswordSubmission != nil || externalMail != nil ? account.email : nil,
+                            waitsForPasswordSubmitter: checkPasswordPage)
                     }
                 }
                 if passwordResult == .ambiguous || passwordResult == .noForm {
@@ -3148,13 +3176,13 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                     try await Task.sleep(for: .milliseconds(250))
                     continue
                 }
-                if passwordLoginRequest != nil || externalMail != nil,
+                if subscriptionCheck || passwordLoginRequest != nil || externalMail != nil,
                    session.webView.url?.host?.lowercased() != "auth.openai.com" ||
                     session.webView.url?.path.lowercased().hasPrefix("/mfa-challenge/") != true {
                     try await Task.sleep(for: .milliseconds(250))
                     continue
                 }
-                if externalMail != nil, !TOTPService.isValidSecret(secret) {
+                if (subscriptionCheck || externalMail != nil), !TOTPService.isValidSecret(secret) {
                     return .manual("OpenAI запросил код приложения-аутентификатора. Введите его в браузере.", proof)
                 }
                 if isRegistrationRecovery {
@@ -3181,9 +3209,9 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 let otpPageURL = session.webView.url
                 let isMFAChallenge = otpPageURL?.host?.lowercased() == "auth.openai.com" &&
                     otpPageURL?.path.lowercased().hasPrefix("/mfa-challenge/") == true
-                if (requireExplicitProof || externalMail != nil) && !isMFAChallenge { continue }
+                if (subscriptionCheck || requireExplicitProof || externalMail != nil) && !isMFAChallenge { continue }
                 if Self.isPasswordEmailCodeRoute(otpPageURL) { continue }
-                if externalMail != nil {
+                if subscriptionCheck || externalMail != nil {
                     let text = try await authenticationPageText(in: session)
                     guard otpPageURL == session.webView.url else { continue }
                     if Self.isEmailLoginChallenge(text) {
@@ -3192,8 +3220,8 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 }
                 let code = try TOTPService.code(secret: secret)
                 var otpResult = try await submitAuthenticationOTP(value: code, in: session,
-                                                                  expectedPageURL: externalMail == nil ? recoveryPageURL : otpPageURL)
-                if externalMail != nil, otpPageURL != session.webView.url, otpResult != .submitted { continue }
+                                                                  expectedPageURL: subscriptionCheck || externalMail != nil ? otpPageURL : recoveryPageURL)
+                if subscriptionCheck || externalMail != nil, otpPageURL != session.webView.url, otpResult != .submitted { continue }
                 if Self.needsKeyboardMFAFallback(
                     url: session.webView.url,
                     formResult: otpResult)
@@ -3295,6 +3323,9 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         }
         if operationIsCancelled || (automaticallyWaitForTransitions && generation != session.cancellationGeneration) {
             return .failure("Stopped")
+        }
+        if subscriptionCheck, Self.isPasswordEmailCodeRoute(session.webView.url) {
+            return .manual("Подтвердите вход в браузере, затем нажмите «Продолжить» в приложении.", proof)
         }
         return .manual("Automatic login timed out. Continue in the browser.", proof)
     }
@@ -3529,7 +3560,8 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         context: AutomationContext,
         in session: BrowserSession,
         expectedPageURL: URL? = nil,
-        expectedEmail: String? = nil
+        expectedEmail: String? = nil,
+        waitsForPasswordSubmitter: Bool = false
     ) async throws -> FormResult {
         if let expectedPageURL, session.webView.url != expectedPageURL { return .notFound }
         switch context {
@@ -3629,6 +3661,10 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
           const field = fields[0];
           const form = field.form;
           if (!form) return "noForm";
+          const waitForPassword = \(waitsForPasswordSubmitter);
+          if (waitForPassword && (location.origin !== "https://auth.openai.com" ||
+              !["/log-in/password", "/log-in/password/"].includes(location.pathname) ||
+              field.type !== "password" || field.readOnly || field.closest("[inert]"))) return "ambiguous";
           const matchesEmail = () => {
             if (!expectedEmail) return true;
             let scope = form;
@@ -3649,10 +3685,11 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
           if (!matchesEmail()) return "ambiguous";
           let submitters = [...form.querySelectorAll(
             "button:not([type]), button[type='submit'], input[type='submit']")]
-            .filter(visible);
-          if (submitters.length > 1 && \(allowsPasswordLoginSubmitter ? "true" : "false") &&
+            .filter(waitForPassword ? displayed : visible);
+          if ((waitForPassword || submitters.length > 1) && \(allowsPasswordLoginSubmitter ? "true" : "false") &&
               location.origin === "https://auth.openai.com" &&
-              location.pathname === "/log-in/password" && field.type === "password") {
+              (location.pathname === "/log-in/password" || (waitForPassword && location.pathname === "/log-in/password/")) &&
+              field.type === "password") {
             const label = element => normalize(
               element.innerText || element.value || element.getAttribute("aria-label"));
             const primary = submitters.filter(element =>
@@ -3664,17 +3701,28 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 new URL(form.action, location.href).origin === location.origin &&
                 new URL(primary[0].formAction || form.action, location.href).origin === location.origin) {
               submitters = primary;
-            }
+            } else if (waitForPassword) return submitters.length === 0 ? "notFound" : "ambiguous";
           }
           if (submitters.length > 1) return "ambiguous";
           const setter = Object.getOwnPropertyDescriptor(
             window.HTMLInputElement.prototype, "value")?.set;
           if (!setter) return "ambiguous";
-          setter.call(field, \(valueJSON));
-          field.dispatchEvent(new Event("input", { bubbles: true }));
-          field.dispatchEvent(new Event("change", { bubbles: true }));
+          if (!waitForPassword || field.value !== \(valueJSON)) {
+            setter.call(field, \(valueJSON));
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+            field.dispatchEvent(new Event("change", { bubbles: true }));
+          }
           if (expectedPageURL && location.href !== expectedPageURL) return "notFound";
           if (!matchesEmail()) return "ambiguous";
+          if (waitForPassword) {
+            const button = submitters[0];
+            if (!field.isConnected || field.form !== form || !button.isConnected || button.form !== form ||
+                !displayed(button) || button.closest("[inert]") || !visible(field) || field.readOnly ||
+                new URL(form.action, location.href).origin !== location.origin ||
+                new URL(button.formAction || form.action, location.href).origin !== location.origin) return "notFound";
+            if (button.matches(":disabled") || button.getAttribute("aria-disabled") === "true" ||
+                field.value !== \(valueJSON)) return "notFound";
+          }
           if (submitters.length === 1) submitters[0].click();
           else if (typeof form.requestSubmit === "function") form.requestSubmit();
           else form.submit();
