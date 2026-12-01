@@ -4,8 +4,9 @@ set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd -P)
 APP_NAME="GPT Account Manager"
 PRODUCT_NAME="GPTAccountManager"
+APP_VERSION=$(<"$ROOT_DIR/VERSION")
 BUILD_DIR="$ROOT_DIR/.build/distribution"
-OUTPUT="$ROOT_DIR/dist/GPT-Account-Manager-$(date +%Y-%m-%d)-universal.dmg"
+OUTPUT="$ROOT_DIR/dist/GPT-Account-Manager-$APP_VERSION-universal.dmg"
 
 if [[ -e "$OUTPUT" || -e "$OUTPUT.sha256" ]]; then
   echo "Release already exists: $OUTPUT" >&2
@@ -44,7 +45,7 @@ plutil -insert CFBundleIdentifier -string "local.wemakecode.gptaccountmanager" "
 plutil -insert CFBundleName -string "$APP_NAME" "$INFO_PLIST"
 plutil -insert CFBundleDisplayName -string "$APP_NAME" "$INFO_PLIST"
 plutil -insert CFBundleIconFile -string AppIcon "$INFO_PLIST"
-plutil -insert CFBundleShortVersionString -string "1.0.0" "$INFO_PLIST"
+plutil -insert CFBundleShortVersionString -string "$APP_VERSION" "$INFO_PLIST"
 plutil -insert CFBundleVersion -string "$(date +%Y%m%d%H%M)" "$INFO_PLIST"
 plutil -insert LSMinimumSystemVersion -string "14.0" "$INFO_PLIST"
 plutil -insert NSPrincipalClass -string NSApplication "$INFO_PLIST"

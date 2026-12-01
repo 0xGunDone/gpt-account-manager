@@ -8,6 +8,7 @@ fi
 ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd -P)
 PRODUCT_NAME="GPTAccountManager"
 APP_NAME="GPT Account Manager"
+APP_VERSION=$(<"$ROOT_DIR/VERSION")
 INSTALLED_BUNDLE="$ROOT_DIR/dist/$APP_NAME.app"
 WORKER_ROOT="$ROOT_DIR/BrowserWorker"
 BUILD_ONLY=false
@@ -83,8 +84,8 @@ plutil -insert CFBundleIdentifier -string "local.wemakecode.gptaccountmanager" "
 plutil -insert CFBundleName -string "$APP_NAME" "$INFO_PLIST"
 plutil -insert CFBundleDisplayName -string "$APP_NAME" "$INFO_PLIST"
 plutil -insert CFBundleIconFile -string AppIcon "$INFO_PLIST"
-plutil -insert CFBundleShortVersionString -string "1.1.6" "$INFO_PLIST"
-plutil -insert CFBundleVersion -string "9" "$INFO_PLIST"
+plutil -insert CFBundleShortVersionString -string "$APP_VERSION" "$INFO_PLIST"
+plutil -insert CFBundleVersion -string "10" "$INFO_PLIST"
 plutil -insert LSMinimumSystemVersion -string "14.0" "$INFO_PLIST"
 plutil -insert NSPrincipalClass -string NSApplication "$INFO_PLIST"
 plutil -insert NSHighResolutionCapable -bool true "$INFO_PLIST"

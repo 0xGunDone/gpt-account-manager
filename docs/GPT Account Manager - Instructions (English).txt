@@ -15,16 +15,27 @@ manage.
 SYSTEM REQUIREMENTS
 
 - macOS 14 or later
-- Git, Swift 6 (Xcode 16 or a compatible Command Line Tools installation)
-- Node.js 20 or later with npm
+- For source builds: Git, Swift 6 (Xcode 16 or compatible Command Line Tools),
+  and Node.js 20 or later with npm.
 
 INSTALLATION AND UPDATES
 
-    git clone --branch v1.1.3 https://github.com/0xGunDone/gpt-account-manager.git
+For a ready-to-install app, download the universal DMG from Assets at
+https://github.com/0xGunDone/gpt-account-manager/releases/latest
+Open the DMG and drag the app to Applications. Use the same page to download
+future DMG updates.
+
+To build from source:
+
+    git clone --branch main https://github.com/0xGunDone/gpt-account-manager.git
     cd gpt-account-manager
-    git switch -c main
-    git branch --set-upstream-to=origin/main main
     ./run.sh
+
+If a clean checkout is on a release tag, run git fetch origin, git switch main,
+and git pull --ff-only origin main before running ./run.sh.
+If you downloaded a ZIP or cloned only the tag with --single-branch, use the
+clone command above. To keep the existing folder, add gpt-account-manager-clean
+to the end of the git clone command and enter that folder.
 
 After the first build, open dist/GPT Account Manager.app from Finder or the
 Dock. At startup the app checks the latest stable GitHub release and shows the
@@ -33,6 +44,7 @@ build, and installation progress before relaunching. Keep the app in dist
 inside a clean clone on main tracking origin/main. If the check or build fails,
 you can continue with the installed version. ./run.sh uses the same release
 channel to update and build from Terminal.
+Use ./run.sh --build-only to verify the build without installing or launching.
 See the README for password configuration and the Safari extension.
 
 MAIN WINDOW

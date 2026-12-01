@@ -1206,7 +1206,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 switch try await authenticatorSwitch(click: false, in: session) {
                 case .on:
                     let externalMail = externalLoginMail(for: working, in: session)
-                    let toggle = try await ExternalLoginMailRequest.performTrigger(
+                    let toggle: AuthenticatorSwitchResult = try await ExternalLoginMailRequest.performTrigger(
                         request: externalMail, in: session, from: session.webView.url,
                         skipped: .notFound, wasSubmitted: { $0 == .clicked }
                     ) {
@@ -1428,7 +1428,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                         stage: .removingOldMethod,
                         message: "The original authenticated browser session is unavailable.")
                 }
-                let toggle = try await ExternalLoginMailRequest.performTrigger(
+                let toggle: AuthenticatorSwitchResult = try await ExternalLoginMailRequest.performTrigger(
                     request: externalMail, in: session, from: session.webView.url,
                     skipped: .notFound, wasSubmitted: { $0 == .clicked }
                 ) {
@@ -1866,7 +1866,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                         guard !operationIsCancelled, generation == session.cancellationGeneration else {
                             return .failure("Подключение 2FA остановлено.")
                         }
-                        let started = try await ExternalLoginMailRequest.performTrigger(
+                        let started: ControlResult = try await ExternalLoginMailRequest.performTrigger(
                             request: rotationMail, in: session, from: session.webView.url,
                             skipped: .notFound, wasSubmitted: { $0 == .clicked }
                         ) {
@@ -2307,7 +2307,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                         }
                     }
                 } else if path == "/log-in/password", !submittedPassword, !account.password.isEmpty {
-                    let password = try await ExternalLoginMailRequest.performTrigger(
+                    let password: FormResult = try await ExternalLoginMailRequest.performTrigger(
                         request: externalMail, in: session, from: pageURL,
                         skipped: .notFound, wasSubmitted: { $0 == .submitted }
                     ) {
