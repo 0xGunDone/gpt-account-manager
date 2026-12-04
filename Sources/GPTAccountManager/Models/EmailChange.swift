@@ -25,6 +25,7 @@ struct PendingEmailChange: Codable, Equatable, Sendable {
     var requestedAt: Date? = nil
     var originalUserID: String? = nil
     var requestAttemptID: UUID? = nil
+    var recoveringConfirmationLogin: Bool? = nil
 }
 
 struct EmailChangeProof: Equatable, Sendable {

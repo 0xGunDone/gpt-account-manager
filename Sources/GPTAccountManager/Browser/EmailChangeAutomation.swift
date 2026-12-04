@@ -94,6 +94,13 @@ final class EmailChangeAutomation: EmailChanging {
     }
     private var authenticationMailRequests: [ObjectIdentifier: AuthenticationMailRequest] = [:]
 
+    private static func isSettingsLoginHandoff(_ url: URL?) -> Bool {
+        guard TrustedChatGPTOrigin.allowsMetadata(url), let url, url.path == "/auth/login",
+              let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              !query.contains(where: { $0.name == "error" }) else { return false }
+        return query.filter { $0.name == "next" }.map(\.value) == ["/settings/account"]
+    }
+
     init(browser: ChatGPTAutomation, mailbox: EmailCodeReceiving, waitNoticeInterval: Duration = .seconds(60)) {
         self.browser = browser
         self.mailbox = mailbox
@@ -212,7 +219,7 @@ final class EmailChangeAutomation: EmailChanging {
                     session.setOperationMessage("Восстановление смены email: открывается сохранённая сессия…")
                     _ = await session.loadInitialPage(URL(string: "https://chatgpt.com/settings/account")!, seconds: 25)
                     try checkCancellation()
-                    reopenRequest = true
+                    reopenRequest = !Self.isSettingsLoginHandoff(session.webView.url)
                 }
                 if let identity = try? await Self.identity(in: session) {
                     guard identity.userID == change.originalUserID else {
@@ -236,7 +243,7 @@ final class EmailChangeAutomation: EmailChanging {
                     if kind == .emailCode { reopenRequest = false }
                 }
             }
-            if change.phase == .reserved || reopenRequest {
+            if change.phase == .reserved || (reopenRequest && change.recoveringConfirmationLogin != true) {
                 observe(.preparing, in: session)
                 session.setOperationMessage("Смена email: проверка Mail.ru и входа в аккаунт…")
                 if session.webView.url != nil { _ = try await dismissEmailNotice(in: session, generation: generation) }
@@ -371,6 +378,8 @@ final class EmailChangeAutomation: EmailChanging {
 
             var nextWaitNotice = ContinuousClock.now.advanced(by: waitNoticeInterval)
             var submittedChallenges: Set<String> = []
+            var attemptedRecoveryLogin = false
+            var confirmationDeadline: ContinuousClock.Instant?
             session.setOperationMessage("Смена email: ожидается подтверждение OpenAI…")
             while true {
                 try checkCancellation()
@@ -380,10 +389,62 @@ final class EmailChangeAutomation: EmailChanging {
                     try await self.checkForManualAction(in: session)
                     return try await EmailChangeForm.inspect(in: session)
                 }
+                observe(state.kind)
+                let handoff = Self.isSettingsLoginHandoff(session.webView.url)
+                let resumingLogin = change.recoveringConfirmationLogin == true &&
+                    session.webView.url?.host?.lowercased() == "auth.openai.com"
+                if handoff || (resumingLogin && !attemptedRecoveryLogin) {
+                    if change.recoveringConfirmationLogin != true {
+                        change.recoveringConfirmationLogin = true
+                        try onCheckpoint(change)
+                    }
+                    guard !attemptedRecoveryLogin else {
+                        return .manual("OpenAI снова открыл вход. Запрос смены email и зарезервированный адрес сохранены.")
+                    }
+                    attemptedRecoveryLogin = true
+                    if handoff { authenticationMailRequests.removeValue(forKey: ObjectIdentifier(session)) }
+                    session.setOperationMessage("Смена email: восстанавливается вход в исходный аккаунт…")
+                    try await login(account: account, in: session, generation: generation, recovering: change)
+                    try checkCancellation()
+                    session.setOperationMessage("Вход восстановлен. Ожидается форма подтверждения email…")
+                    confirmationDeadline = ContinuousClock.now + .seconds(15)
+                    continue
+                }
+                var restoredIdentity: EmailChangeProof?
+                let observedURL = session.webView.url
+                if change.recoveringConfirmationLogin == true, TrustedChatGPTOrigin.allowsMetadata(observedURL),
+                   !session.webView.isLoading {
+                    if let identity = try? await Self.identity(in: session) {
+                        try checkCancellation()
+                        guard session.webView.url == observedURL, !session.webView.isLoading else { continue }
+                        guard identity.userID == change.originalUserID else {
+                            return .failure("Открыта другая учётная запись. Смена email остановлена.")
+                        }
+                        if identity.email.caseInsensitiveCompare(change.newEmail) == .orderedSame {
+                            change.phase = .confirming
+                            try onCheckpoint(change)
+                            return await verify(account: account, change: change, generation: generation)
+                        }
+                        guard identity.email.caseInsensitiveCompare(change.originalEmail) == .orderedSame else {
+                            return .failure("Текущий email не совпадает с сохранённой операцией.")
+                        }
+                        restoredIdentity = identity
+                    }
+                    if confirmationDeadline == nil { confirmationDeadline = ContinuousClock.now + .seconds(15) }
+                }
+                if let confirmationDeadline, ContinuousClock.now >= confirmationDeadline, state.kind != .emailCode {
+                    return .manual("OpenAI не вернул форму кода. Прежний запрос и оба адреса сохранены. Если новый адрес уже подтверждён, нажмите «Проверить новый email».")
+                }
                 _ = try await reauthenticateIfNeeded(state.kind, account: account, in: session,
                                                       generation: generation, submitted: &submittedChallenges)
                 switch state.kind {
                 case .emailCode:
+                    if change.recoveringConfirmationLogin == true {
+                        guard restoredIdentity != nil,
+                              state.displayedEmail?.caseInsensitiveCompare(change.newEmail) == .orderedSame else {
+                            return .manual("Не удалось подтвердить исходный аккаунт и адрес на форме кода. Запрос смены email сохранён.")
+                        }
+                    }
                     guard let requestedAt = change.requestedAt else { return .failure("Не сохранено время запроса кода.") }
                     session.setOperationMessage("Смена email: ожидается свежее письмо на \(change.newEmail)…")
                     let mail: MailVerificationCode
@@ -396,6 +457,18 @@ final class EmailChangeAutomation: EmailChanging {
                         continue
                     }
                     try checkCancellation()
+                    if change.recoveringConfirmationLogin == true {
+                        guard session.webView.url == observedURL else { continue }
+                        let identity = try await Self.identity(in: session)
+                        try checkCancellation()
+                        let currentForm = try await EmailChangeForm.inspect(in: session)
+                        try checkCancellation()
+                        guard session.webView.url == observedURL, identity == restoredIdentity,
+                              currentForm.kind == .emailCode,
+                              currentForm.displayedEmail?.caseInsensitiveCompare(change.newEmail) == .orderedSame else {
+                            return .manual("Форма подтверждения изменилась во время ожидания письма. Запрос смены email сохранён.")
+                        }
+                    }
                     // A code submission may change the login even if the response never arrives.
                     change.phase = .confirming
                     try onCheckpoint(change)
@@ -415,7 +488,7 @@ final class EmailChangeAutomation: EmailChanging {
                     try checkCancellation()
                     return await verify(account: account, change: change, generation: generation)
                 case .password, .totp, .emailChallenge: break
-                case .accountSettings:
+                case .accountSettings where change.recoveringConfirmationLogin != true:
                     if let identity = try? await Self.identity(in: session) {
                         guard identity.userID == change.originalUserID else {
                             return .failure("Открыта другая учётная запись. Смена email остановлена.")
@@ -433,7 +506,7 @@ final class EmailChangeAutomation: EmailChanging {
                     // Sending the request can leave this form visible while OpenAI responds.
                     // The persisted request is never sent again by this polling loop.
                     break
-                case .unknown: break
+                case .accountSettings, .unknown: break
                 }
                 try await Task.sleep(for: .milliseconds(350))
             }
@@ -767,18 +840,34 @@ final class EmailChangeAutomation: EmailChanging {
         return false
     }
 
-    private func login(account: AccountRecord, in session: BrowserSession, generation: Int) async throws {
+    private func login(account: AccountRecord, in session: BrowserSession, generation: Int,
+                       recovering change: PendingEmailChange? = nil) async throws {
         var nextWaitNotice = ContinuousClock.now.advanced(by: waitNoticeInterval)
+        let recoveryDeadline = ContinuousClock.now + .seconds(60)
         var emailSent = false
         var loginOpened = false
         var accountChosen = false
         var submittedChallenges: Set<String> = []
         while true {
             guard generation == cancellationGeneration, !Task.isCancelled else { throw CancellationError() }
+            if change != nil, ContinuousClock.now >= recoveryDeadline {
+                throw EmailAutomationError.rejected("OpenAI не завершил повторный вход. Прежний запрос смены email сохранён.")
+            }
             reportContinuedWait(in: session, nextNotice: &nextWaitNotice)
             let authenticated = try await readPage(in: session, generation: generation) {
                 try await self.checkForManualAction(in: session)
                 guard TrustedChatGPTOrigin.allowsMetadata(session.webView.url) else { return false }
+                if let change {
+                    let url = session.webView.url
+                    guard !Self.isSettingsLoginHandoff(url), !session.webView.isLoading,
+                          let proof = try? await Self.identity(in: session),
+                          session.webView.url == url, !session.webView.isLoading else { return false }
+                    guard proof.userID == change.originalUserID,
+                          [change.originalEmail, change.newEmail].contains(where: {
+                              $0.caseInsensitiveCompare(proof.email) == .orderedSame
+                          }) else { throw ChatGPTAutomation.SavedSessionError.wrongAccount }
+                    return true
+                }
                 return try await self.browser.hasAuthenticatedSession(for: account, in: session)
             }
             if authenticated {
@@ -905,38 +994,48 @@ final class EmailChangeAutomation: EmailChanging {
     }
 
     static func submitLoginEmail(_ email: String, in session: BrowserSession) async throws -> Bool {
-        guard TrustedChatGPTOrigin.allowsAuthentication(session.webView.url) else { throw BrowserSessionError.untrustedOrigin }
-        func allowedLoginRoute() -> Bool {
-            (session.webView.url?.host == "auth.openai.com" && ["/log-in", "/log-in-or-create-account"].contains(session.webView.url?.path ?? "")) ||
-                (session.webView.url?.host == "chatgpt.com" && (session.webView.url?.path.isEmpty == true || session.webView.url?.path == "/"))
+        guard let pageURL = session.webView.url, TrustedChatGPTOrigin.allowsAuthentication(pageURL) else {
+            throw BrowserSessionError.untrustedOrigin
         }
-        guard allowedLoginRoute() else { return false }
+        let handoff = isSettingsLoginHandoff(pageURL)
+        let authLogin = pageURL.host == "auth.openai.com" && ["/log-in", "/log-in-or-create-account"].contains(pageURL.path)
+        let guestLogin = pageURL.host == "chatgpt.com" && ["", "/"].contains(pageURL.path)
+        guard authLogin || guestLogin || handoff else { return false }
         let encoded = String(decoding: try JSONEncoder().encode(email), as: UTF8.self)
+        let expectedURL = String(decoding: try JSONEncoder().encode(pageURL.absoluteString), as: UTF8.self)
         let generation = session.cancellationGeneration
         let findForm = """
-          const authLogin = location.protocol === 'https:' && location.hostname === 'auth.openai.com' && ['/log-in', '/log-in-or-create-account'].includes(location.pathname);
-          const guestLogin = location.protocol === 'https:' && location.hostname === 'chatgpt.com' && location.pathname === '/';
-          if (!authLogin && !guestLogin) return 'invalid';
+          if (location.href !== new URL(\(expectedURL)).href) return 'invalid';
+          const guestLogin = \(guestLogin);
+          const handoffLogin = \(handoff);
           const shown = e => {
             const rect = e.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0 && getComputedStyle(e).visibility !== 'hidden' &&
               !e.closest('[hidden], [aria-hidden="true"], [inert]');
           };
           let scope = document;
-          if (guestLogin) {
+          if (guestLogin || handoffLogin) {
+            const heading = e => shown(e) &&
+              /^(Войти или зарегистрироваться|Log in or sign up|Log in|Войти)$/i.test(e.innerText.trim());
             const dialogs = [...document.querySelectorAll('[role="dialog"], dialog')].filter(shown).filter(e =>
-              [...e.querySelectorAll('h1,h2,[role="heading"]')].some(h => shown(h) &&
-                /^(Войти или зарегистрироваться|Log in or sign up|Log in|Войти)$/i.test(h.innerText.trim())));
-            if (dialogs.length !== 1) return 'invalid';
-            scope = dialogs[0];
+              [...e.querySelectorAll('h1,h2,[role="heading"]')].some(heading));
+            if (dialogs.length === 1) scope = dialogs[0];
+            else if (!handoffLogin || dialogs.length !== 0 ||
+                [...document.querySelectorAll('h1,h2,[role="heading"]')].filter(heading).length !== 1) return 'invalid';
           }
           const fields = [...scope.querySelectorAll('input[type="email"]')].filter(shown)
             .filter(e => !e.disabled && !e.readOnly);
-          if (fields.length !== 1 || (!fields[0].form && !guestLogin)) return 'invalid';
+          if (fields.length !== 1 || (!fields[0].form && !guestLogin && !handoffLogin)) return 'invalid';
           const form = fields[0].form || scope;
           const buttons = [...form.querySelectorAll('button, input[type="submit"]')].filter(shown)
             .filter(e => /^(Continue|Продолжить)$/i.test((e.innerText || e.value || '').trim()));
           if (buttons.length !== 1) return 'invalid';
+          if (handoffLogin) {
+            const owner = fields[0].form;
+            if (buttons[0].form && buttons[0].form !== owner) return 'invalid';
+            const target = new URL(buttons[0].getAttribute('formaction') || owner?.action || location.href, location.href);
+            if (target.origin !== location.origin || target.username || target.password) return 'invalid';
+          }
         """
         try Task.checkCancellation()
         let filled = try await session.evaluate("""
@@ -953,7 +1052,7 @@ final class EmailChangeAutomation: EmailChanging {
             try Task.checkCancellation()
             guard generation == session.cancellationGeneration else { throw CancellationError() }
             guard TrustedChatGPTOrigin.allowsAuthentication(session.webView.url) else { throw BrowserSessionError.untrustedOrigin }
-            guard allowedLoginRoute() else { return false }
+            guard session.webView.url == pageURL else { return false }
             let result = try await session.evaluate("""
             (() => {
               \(findForm)

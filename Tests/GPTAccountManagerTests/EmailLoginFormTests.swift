@@ -6,6 +6,7 @@ import Testing
 @MainActor
 private final class EmailLoginFixtureMailbox: EmailCodeReceiving {
     var baselineCalls = 0
+    var codeCalls = 0
     var onBaseline: (() async throws -> Void)?
     func captureBaseline() async throws -> Set<String> {
         baselineCalls += 1
@@ -13,6 +14,7 @@ private final class EmailLoginFixtureMailbox: EmailCodeReceiving {
         return []
     }
     func waitForCode(alias: String, since: Date, excluding: Set<String>) async throws -> MailVerificationCode {
+        codeCalls += 1
         throw CancellationError()
     }
     func cancel() {}
@@ -81,6 +83,15 @@ struct EmailLoginFormTests {
         let session = try await fixture(form(label: "Продолжить"), url: "https://auth.openai.com/log-in-or-create-account")
         #expect(try await EmailChangeAutomation.submitLoginEmail("new@icloud.com", in: session))
         #expect(try await session.evaluate("document.querySelector('input').value") as? String == "new@icloud.com")
+        #expect(try await session.evaluate("document.body.dataset.count") as? String == "1")
+    }
+
+    @Test func chatGPTSettingsHandoffLoginRouteSubmitsVerificationEmail() async throws {
+        let session = try await fixture(
+            "<div role='dialog'><h2>Войти или зарегистрироваться</h2>\(form(label: "Продолжить"))</div>",
+            url: "https://chatgpt.com/auth/login?next=%2Fsettings%2Faccount")
+        #expect(try await EmailChangeAutomation.submitLoginEmail("old@icloud.com", in: session))
+        #expect(try await session.evaluate("document.querySelector('input').value") as? String == "old@icloud.com")
         #expect(try await session.evaluate("document.body.dataset.count") as? String == "1")
     }
 
@@ -176,6 +187,63 @@ struct EmailLoginFormTests {
         #expect(message.contains("OpenAI") && message.contains("подтверждение личности"))
         #expect(mailbox.baselineCalls == 0)
         #expect(try await session.evaluate("window.submissions === 0 && document.querySelector('input').value === ''") as? Bool == true)
+    }
+
+    @Test func requestedEmailChangeUsesSavedLoginAndStopsOnDifferentUserID() async throws {
+        let session = try await fixture("""
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action 'none'">
+        <div role="dialog"><h2>Войти или зарегистрироваться</h2>
+        <form onsubmit="event.preventDefault();document.body.dataset.login=this.email.value">
+          <label>Адрес электронной почты<input name="email" type="email"></label><button>Продолжить</button>
+        </form></div>
+        <script>window.fetch=async()=>({ok:true,json:async()=>({})});</script>
+        """, url: "https://chatgpt.com/auth/login?next=%2Fsettings%2Faccount")
+        let mailbox = EmailLoginFixtureMailbox()
+        let changer = EmailChangeAutomation(browser: ChatGPTAutomation(
+            sessionManager: WebSessionManager(accountSessionFactory: { _ in session })), mailbox: mailbox)
+        var account = pendingAccount()
+        var request = try #require(account.pendingEmailChange)
+        request.requestAttemptID = UUID()
+        request.baselineMessageIDs = ["before-original-request"]
+        account.pendingEmailChange = request
+
+        var checkpoints: [PendingEmailChange] = []
+        let task = Task {
+            await changer.changeEmail(account: account) { checkpoints.append($0) }
+        }
+        defer { changer.cancel(); task.cancel() }
+        try await waitFor("document.body.dataset.login === 'old@example.com'", in: session)
+        try await load("""
+        <h1>Введите пароль</h1><p>old@example.com</p>
+        <form onsubmit="event.preventDefault();document.body.dataset.password=this.password.value">
+          <label>Пароль<input name="password" type="password"></label><button>Продолжить</button>
+        </form>
+        """, url: "https://auth.openai.com/log-in/password", in: session)
+        try await waitFor("document.body.dataset.password === 'fixture-password'", in: session)
+        try await load("""
+        <div role="dialog"><h2>Edit email address</h2>
+        <form onsubmit="event.preventDefault();document.body.dataset.resent='yes'">
+          <input type="email"><button>Send verification email</button>
+        </form></div>
+        <script>window.fetch=async()=>({ok:true,json:async()=>({user:{email:'old@example.com',id:'different-user'}})});</script>
+        """, url: "https://chatgpt.com/settings/account", in: session)
+
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            task.cancel()
+        }
+        defer { timeout.cancel() }
+        switch await task.value {
+        case .manual(let message), .failure(let message):
+            #expect(message.contains("другому аккаунту") || message.contains("другая учётная запись"))
+        case .success:
+            Issue.record("Different user ID must stop email recovery")
+        }
+        var expectedCheckpoint = request
+        expectedCheckpoint.recoveringConfirmationLogin = true
+        #expect(checkpoints == [expectedCheckpoint])
+        #expect(mailbox.codeCalls == 0)
+        #expect(try await session.evaluate("document.body.dataset.resent === undefined && document.querySelector('input').value === ''") as? Bool == true)
     }
 
     @Test func passwordFieldCanArriveLateAndSubmittedChallengeIsNotRepeated() async throws {

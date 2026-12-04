@@ -121,15 +121,17 @@ struct EmailContinuousWaitTests {
         #expect((try await verification.evaluate("window.reads") as? Int ?? 0) > failedRead)
     }
 
-    @Test func slowEditorRequestMailboxAndVerificationContinueWithoutReplay() async throws {
+    @Test(arguments: [false, true])
+    func slowEditorRequestMailboxAndVerificationContinueWithoutReplay(loginHandoff: Bool) async throws {
         let original = BrowserSession(dataStore: .nonPersistent())
         let entry = String(decoding: try JSONEncoder().encode(Self.emailEntry), as: UTF8.self)
         let code = String(decoding: try JSONEncoder().encode(Self.emailCode), as: UTF8.self)
         try await load("""
         <main id="flow"><button aria-label="Change email address: old@example.com" onclick="window.opens++">Edit</button></main>
         <script>
-          window.opens=0; window.emailSubmissions=0; window.codeSubmissions=0;
-          window.fetch=async()=>({ok:true,json:async()=>({user:{email:window.codeSubmissions ? 'new@example.com' : 'old@example.com',id:'same-user'}})});
+          window.opens=0; window.emailSubmissions=0; window.codeSubmissions=0; window.logins=0;
+          window.fetch=async()=>({ok:true,json:async()=>location.pathname === '/auth/login' ? {} :
+            {user:{email:window.codeSubmissions ? 'new@example.com' : 'old@example.com',id:'same-user'}}});
           window.showEntry=()=>document.getElementById('flow').innerHTML=\(entry);
           window.showCode=()=>document.getElementById('flow').innerHTML=\(code);
         </script>
@@ -172,9 +174,28 @@ struct EmailContinuousWaitTests {
         try await waitUntil { original.operationMessage?.contains("продолжается автоматически") == true }
         #expect(!finished && checkpoints.map(\.phase) == [.reserved, .requested])
         #expect(try await original.evaluate("window.opens === 1 && window.emailSubmissions === 1") as? Bool == true)
-        _ = try await original.evaluate("(() => { window.showCode(); return true; })()")
+        if loginHandoff {
+            _ = try await original.evaluate("""
+            (() => {
+              history.replaceState({}, '', '/auth/login?next=%2Fsettings%2Faccount');
+              document.getElementById('flow').innerHTML = '<div role="dialog"><h2>Войти или зарегистрироваться</h2><form><input type="email"><button>Продолжить</button></form></div>';
+              document.querySelector('form').onsubmit = event => {
+                event.preventDefault();
+                if (document.querySelector('input').value !== 'old@example.com') return;
+                window.logins++;
+                history.replaceState({}, '', '/settings/account');
+                window.showCode();
+              };
+              return true;
+            })()
+            """)
+        } else {
+            _ = try await original.evaluate("(() => { window.showCode(); return true; })()")
+        }
         try await waitUntil { verification.operationMessage?.contains("продолжается автоматически") == true }
-        #expect(!finished && checkpoints.map(\.phase) == [.reserved, .requested, .confirming])
+        let expectedPhases: [EmailChangePhase] = loginHandoff ? [.reserved, .requested, .requested, .confirming] : [.reserved, .requested, .confirming]
+        #expect(!finished && checkpoints.map(\.phase) == expectedPhases)
+        #expect(try await original.evaluate("window.logins") as? Int == (loginHandoff ? 1 : 0))
         #expect(try await original.evaluate("window.emailSubmissions === 1 && window.codeSubmissions === 1") as? Bool == true)
         _ = try await verification.evaluate("(() => { window.allowLogin=true; return true; })()")
         try await waitUntil { finished }
@@ -183,7 +204,12 @@ struct EmailContinuousWaitTests {
         #expect(mailbox.requests.count == 2)
         let requested = try #require(checkpoints.first { $0.phase == .requested })
         #expect(mailbox.requests.allSatisfy { $0.since == requested.requestedAt && $0.excluding == requested.baselineMessageIDs })
-        #expect(mailbox.baselineCalls == 3) // Original login, email request, isolated verification login.
+        if loginHandoff {
+            var recovering = requested
+            recovering.recoveringConfirmationLogin = true
+            #expect(checkpoints[2] == recovering)
+        }
+        #expect(mailbox.baselineCalls == (loginHandoff ? 4 : 3))
         #expect(originalBlocker.requestedURLs.isEmpty && verificationBlocker.requestedURLs.isEmpty)
     }
 
