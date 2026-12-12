@@ -323,7 +323,10 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         case ambiguous
         case noForm
         case ready
-        case submitted
+    }
+
+    private enum MFASubmissionStep: String {
+        case probe, fill, submit
     }
 
     enum ControlResult: String {
@@ -3425,27 +3428,33 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         in session: BrowserSession,
         expectedPageURL: URL? = nil
     ) async throws -> FormResult {
-        guard session.webView.url?.host?.lowercased() == "auth.openai.com",
-              session.webView.url?.path.lowercased().hasPrefix("/mfa-challenge/") == true
+        let view = session.webView
+        guard let pageURL = view.url, TrustedChatGPTOrigin.allowsAuthentication(pageURL),
+              pageURL.host?.lowercased() == "auth.openai.com",
+              pageURL.path.lowercased().hasPrefix("/mfa-challenge/"),
+              expectedPageURL == nil || pageURL == expectedPageURL
         else { throw BrowserSessionError.untrustedOrigin }
+        let generation = session.cancellationGeneration
+        let attemptJSON = try Self.json(UUID().uuidString)
         let selectorsJSON = try Self.json(selectors)
         let valueJSON = try Self.json(value)
-        let expectedPageURLJSON = try Self.json(expectedPageURL?.absoluteString ?? "")
-        let probeScript = Self.mfaChallengeScript(
-            selectorsJSON: selectorsJSON,
-            valueJSON: valueJSON,
-            expectedPageURLJSON: expectedPageURLJSON,
-            submit: false)
-        let submitScript = Self.mfaChallengeScript(
-            selectorsJSON: selectorsJSON,
-            valueJSON: valueJSON,
-            expectedPageURLJSON: expectedPageURLJSON,
-            submit: true)
+        let pageURLJSON = try Self.json(pageURL.absoluteString)
+        func script(_ step: MFASubmissionStep) -> String {
+            Self.mfaChallengeScript(selectorsJSON: selectorsJSON, valueJSON: valueJSON,
+                                    pageURLJSON: pageURLJSON, attemptJSON: attemptJSON, step: step)
+        }
+        func checkCancellation() throws {
+            try Task.checkCancellation()
+            guard !operationIsCancelled, generation == session.cancellationGeneration,
+                  session.webView === view else { throw CancellationError() }
+        }
+        let probeScript = script(.probe)
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(2))
 
         while clock.now < deadline {
-            if let expectedPageURL, session.webView.url != expectedPageURL { return .notFound }
+            try checkCancellation()
+            guard view.url == pageURL else { return .notFound }
             let mainRaw = try await session.evaluate(probeScript) as? String
             let main = mainRaw.flatMap(MFAFrameResult.init(rawValue:)) ?? .ambiguous
             let children = await session.evaluateInTrustedChildFrames(probeScript)
@@ -3460,13 +3469,33 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
             let readyCount = (main == .ready ? 1 : 0) + readyChildren.count
 
             if readyCount > 1 { return .ambiguous }
-            if main == .ready {
-                return try await Self.formResult(
-                    from: session.evaluate(submitScript))
-            }
-            if let child = readyChildren.first {
-                return try await Self.formResult(
-                    from: session.evaluate(submitScript, in: child.frame))
+            if readyCount == 1 {
+                let frame = readyChildren.first?.frame
+                func run(_ script: String) async throws -> String? {
+                    if let frame { return try await session.evaluate(script, in: frame) as? String }
+                    return try await session.evaluate(script) as? String
+                }
+                try checkCancellation()
+                guard view.url == pageURL else { return .notFound }
+                let filled = try await run(script(.fill))
+                if filled == "submitted" { return .submitted }
+                guard filled == "filled" else { return .ambiguous }
+
+                // Input can trigger a render that replaces or disables Continue.
+                // Once filled, never fall back to another way to enter or send the code.
+                let submitScript = script(.submit)
+                let submitDeadline = clock.now.advanced(by: .seconds(2))
+                while clock.now < submitDeadline {
+                    try await Task.sleep(for: .milliseconds(50))
+                    try checkCancellation()
+                    guard view.url == pageURL else { return .ambiguous }
+                    switch try await run(submitScript) {
+                    case "submitted": return .submitted
+                    case "waiting": continue
+                    default: return .ambiguous
+                    }
+                }
+                return .ambiguous
             }
             if main == .ambiguous || childStates.contains(where: { $0.state == .ambiguous }) {
                 return .ambiguous
@@ -3479,27 +3508,28 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         return .notFound
     }
 
-    private static func formResult(from value: Any) -> FormResult {
-        guard let raw = value as? String,
-              let result = FormResult(rawValue: raw)
-        else { return .ambiguous }
-        return result
-    }
-
     private static func mfaChallengeScript(
         selectorsJSON: String,
         valueJSON: String,
-        expectedPageURLJSON: String,
-        submit: Bool
+        pageURLJSON: String,
+        attemptJSON: String,
+        step: MFASubmissionStep
     ) -> String {
         """
         (() => {
-          const expectedPageURL = \(expectedPageURLJSON);
+          const expectedPageURL = \(pageURLJSON);
           const samePage = () => {
-            if (!expectedPageURL) return true;
-            try { return window.top.location.href === expectedPageURL; } catch { return false; }
+            try {
+              return window.top.location.href === expectedPageURL &&
+                window.origin === window.top.origin;
+            } catch { return false; }
           };
           if (!samePage()) return "notFound";
+          const step = "\(step.rawValue)";
+          const attemptID = \(attemptJSON);
+          const attempt = document.__gptamMFASubmission;
+          if (step === "submit" && attempt?.id !== attemptID) return "ambiguous";
+          if (step === "submit" && attempt.sent) return "submitted";
           const selectors = \(selectorsJSON);
           const roots = [];
           const collectRoots = root => {
@@ -3516,39 +3546,82 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
             const view = element.ownerDocument?.defaultView || window;
             const style = view.getComputedStyle(element);
             const rect = element.getBoundingClientRect();
-            return style.visibility !== "hidden" && style.display !== "none" &&
-              rect.width > 0 && rect.height > 0 && !element.disabled;
+            return element.isConnected && style.visibility === "visible" && style.display !== "none" &&
+              rect.width > 0 && rect.height > 0 && !element.closest('[hidden], [inert], [aria-hidden="true"]');
           };
+          const enabled = element => !element.matches(':disabled, [aria-disabled="true"]');
           const fields = [...new Set(selectors.flatMap(selector =>
-            roots.flatMap(root => [...root.querySelectorAll(selector)])))].filter(visible);
+            roots.flatMap(root => [...root.querySelectorAll(selector)])))].filter(element =>
+              visible(element) && ["text", "tel", "number"].includes(element.type) && !element.readOnly);
           if (fields.length === 0) return "notFound";
           if (fields.length !== 1) return "ambiguous";
           const field = fields[0];
           const form = field.form;
+          const scope = form || field.getRootNode();
+          const owns = element => form
+            ? element.form === form || (!element.form && element.closest("form") === form)
+            : !element.form && !element.closest("form") && element.getRootNode() === scope;
+          const isContinue = element => {
+            if (!element.matches?.("button, [role='button'], input[type='button'], input[type='submit']")) return false;
+            const label = String(element.innerText || element.value || element.getAttribute("aria-label") || "")
+              .replace(/\\s+/g, " ").trim().toLowerCase();
+            return label === "continue" || label === "продолжить";
+          };
           const controls = roots.flatMap(root => [...root.querySelectorAll(
             "button, [role='button'], input[type='button'], input[type='submit']")])
-            .filter(visible)
-            .filter(element => {
-              const label = String(
-                element.innerText || element.value ||
-                element.getAttribute("aria-label") || "")
-                .replace(/\\s+/g, " ").trim().toLowerCase();
-              return label === "continue" || label === "продолжить";
-          });
+            .filter(element => visible(element) && owns(element) && isContinue(element));
           if (controls.length === 0 && !form) return "noForm";
           if (controls.length > 1) return "ambiguous";
-          if (!\(submit ? "true" : "false")) return "ready";
-          const fieldView = field.ownerDocument?.defaultView || window;
-          const setter = Object.getOwnPropertyDescriptor(
-            fieldView.HTMLInputElement.prototype, "value")?.set;
-          if (!setter) return "ambiguous";
-          setter.call(field, \(valueJSON));
-          field.dispatchEvent(new fieldView.Event("input", { bubbles: true }));
-          field.dispatchEvent(new fieldView.Event("change", { bubbles: true }));
-          if (!samePage()) return "notFound";
-          if (controls.length === 1) controls[0].click();
-          else if (typeof form.requestSubmit === "function") form.requestSubmit();
-          else form.submit();
+          const button = controls[0];
+          const sameOrigin = url => {
+            if (!url) return true;
+            try {
+              const target = new URL(url, document.baseURI);
+              return target.origin === window.top.origin && !target.username && !target.password;
+            } catch { return false; }
+          };
+          if (!sameOrigin(form?.getAttribute("action")) || !sameOrigin(button?.getAttribute("formaction")) ||
+              button?.hasAttribute("href")) return "ambiguous";
+          if (step === "probe") return "ready";
+          if (step === "fill") {
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+            if (!setter || !enabled(field) || (field.value && field.value !== \(valueJSON))) return "ambiguous";
+            if (attempt?.field === field && attempt.form === form) return attempt.sent ? "submitted" : "ambiguous";
+            attempt?.listeners.abort();
+            const state = {id: attemptID, field, form, hadButton: Boolean(button), sent: false,
+              listeners: new AbortController()};
+            document.__gptamMFASubmission = state;
+            const options = {capture: true, signal: state.listeners.signal};
+            const sent = () => {
+              state.sent = true;
+              state.listeners.abort();
+            };
+            (form?.getRootNode() || scope).addEventListener("submit", event => {
+              if (event.target === form) sent();
+            }, options);
+            scope.addEventListener("click", event => {
+              if (event.composedPath().some(element => isContinue(element) && owns(element))) sent();
+            }, options);
+            setTimeout(() => state.listeners.abort(), 2500);
+            if (field.value !== \(valueJSON)) {
+              setter.call(field, \(valueJSON));
+              field.dispatchEvent(new Event("input", {bubbles: true}));
+              if (!state.sent && samePage() && field.isConnected) {
+                field.dispatchEvent(new Event("change", {bubbles: true}));
+              }
+            }
+            return state.sent ? "submitted" : "filled";
+          }
+          if (attempt.field !== field || attempt.form !== form || field.value !== \(valueJSON) ||
+              !enabled(field) || !field.validity.valid) return "ambiguous";
+          if (button ? !enabled(button) : attempt.hadButton) return "waiting";
+          if (!button && [...form.elements].some(element => element.type === "submit" || element.type === "image")) {
+            return "waiting";
+          }
+          attempt.sent = true;
+          attempt.listeners.abort();
+          if (button) button.click();
+          else form.requestSubmit();
           return "submitted";
         })()
         """

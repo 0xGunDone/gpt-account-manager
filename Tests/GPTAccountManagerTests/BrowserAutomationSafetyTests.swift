@@ -1317,6 +1317,57 @@ import WebKit
         #expect(submitted as? String == "mfa")
     }
 
+    @Test(arguments: ["lateEnable", "replaceButton", "autoSubmit", "replaceForm", "cancelled"])
+    func mfaChallengeSubmitsOnlyOnceAfterInputHandlersRun(mode: String) async throws {
+        let session = try await fixtureSession("""
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action 'none'">
+            <form><input name="code" required><button \(mode == "lateEnable" ? "disabled" : "")>Continue</button></form>
+            <script>
+              window.fills = 0;
+              window.clicks = 0;
+              window.submissions = [];
+              document.addEventListener("click", () => window.clicks++);
+              document.addEventListener("submit", event => {
+                event.preventDefault();
+                window.submissions.push(event.target.elements.code.value);
+              });
+              document.addEventListener("input", event => {
+                window.fills++;
+                const form = event.target.form;
+                if ("\(mode)" === "autoSubmit") return form.requestSubmit();
+                if ("\(mode)" === "replaceForm") return form.replaceWith(form.cloneNode(true));
+                const button = form.querySelector("button");
+                if ("\(mode)" === "replaceButton") button.replaceWith(button.cloneNode(true));
+                else {
+                  button.disabled = true;
+                  setTimeout(() => { button.disabled = false; }, "\(mode)" === "cancelled" ? 350 : 150);
+                }
+              });
+            </script>
+            """, baseURL: URL(string: "https://auth.openai.com/mfa-challenge/test")!)
+        let automation = ChatGPTAutomation(sessionManager: WebSessionManager())
+
+        if mode == "cancelled" {
+            let submission = Task { try await automation.submitAuthenticationOTP(value: "123456", in: session) }
+            for _ in 0..<20 {
+                if try await session.evaluate("window.fills") as? Int == 1 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            session.cancelLoading()
+            await #expect(throws: CancellationError.self) { try await submission.value }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(try await session.evaluate("window.clicks") as? Int == 0)
+            #expect(try await session.evaluate("window.submissions") as? [String] == [])
+            return
+        }
+
+        let result = try await automation.submitAuthenticationOTP(value: "123456", in: session)
+        #expect(result == (mode == "replaceForm" ? .ambiguous : .submitted))
+        #expect(try await session.evaluate("window.fills") as? Int == 1)
+        #expect(try await session.evaluate("window.clicks") as? Int == (mode == "lateEnable" || mode == "replaceButton" ? 1 : 0))
+        #expect(try await session.evaluate("window.submissions") as? [String] == (mode == "replaceForm" ? [] : ["123456"]))
+    }
+
     @Test func mfaChallengeSubmitsFieldWhenReactDoesNotUseAFormElement() async throws {
         let session = try await fixtureSession(
             """
