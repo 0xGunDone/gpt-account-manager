@@ -126,6 +126,7 @@ private final class JavaScriptEvaluationGate {
 @MainActor
 final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     private static let keyboardSubmissionGate = KeyboardSubmissionGate()
+    private var isSubmittingMFAWithKeyboard = false
     @Published private(set) var webView: WKWebView
     private(set) var configuredProxy: AccountProxy?
     private let webViewFactory: (WKWebViewConfiguration) -> WKWebView
@@ -180,10 +181,13 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             injectionTime: .atDocumentStart,
             forMainFrameOnly: false,
             in: .page))
+        let manualAuthenticator = ManualAuthenticatorContinue()
+        manualAuthenticator.install(in: configuration.userContentController)
         self.webViewFactory = webViewFactory
         webView = webViewFactory(configuration)
         super.init()
         frameMessageRelay.session = self
+        manualAuthenticator.session = self
         webView.navigationDelegate = self
         webView.uiDelegate = self
         observeURL()
@@ -513,6 +517,16 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         return webView.window != nil
     }
 
+    func canContinueManualAuthenticator(in view: WKWebView, from frame: WKFrameInfo) -> Bool {
+        guard view === webView, frame.isMainFrame, isVisible, !isSubmittingMFAWithKeyboard,
+              view.window?.isKeyWindow == true, !view.isHiddenOrHasHiddenAncestor,
+              view.bounds.width > 1, view.bounds.height > 1, !view.isLoading,
+              let url = view.url, TrustedChatGPTOrigin.allowsAuthentication(url),
+              url.host?.lowercased() == "auth.openai.com", url.path.hasPrefix("/mfa-challenge/")
+        else { return false }
+        return frame.securityOrigin.protocol == "https" && frame.securityOrigin.host == "auth.openai.com"
+    }
+
     /// Native events are required by the birthday control's trusted key handlers.
     /// This only fills the scoped about-you form; it never presses Continue.
     func fillBirthdayUsingKeyboard(_ birthDate: String, expectedURL: URL, expectedName: String) async -> Bool {
@@ -663,6 +677,8 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
                   webView.url?.host?.lowercased() == "auth.openai.com",
                   webView.url?.path.lowercased().hasPrefix("/mfa-challenge/") == true
             else { return false }
+            isSubmittingMFAWithKeyboard = true
+            defer { isSubmittingMFAWithKeyboard = false }
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.makeKey()
