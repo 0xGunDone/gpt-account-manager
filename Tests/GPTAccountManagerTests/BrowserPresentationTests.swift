@@ -113,7 +113,7 @@ private final class LocalMFABatchRotator: TwoFARotating {
         }
         do {
             _ = try await session.evaluate("document.querySelector('#before').focus()")
-            let submittedByKeyboard = await session.submitMFAUsingKeyboard(expectedCode)
+            let submittedByKeyboard = await session.submitMFAUsingKeyboard(expectedCode, expectedPageURL: session.webView.url) == .submitted
             var submittedValue: String?
             for _ in 0..<10 {
                 submittedValue = try await session.evaluate(
@@ -387,7 +387,7 @@ struct BrowserPresentationTests {
         await settle { !session.webView.isLoading && session.webView.window === window }
         _ = try await session.evaluate("document.querySelector('#before').focus()")
 
-        #expect(await session.submitMFAUsingKeyboard("123456"))
+        #expect(await session.submitMFAUsingKeyboard("123456", expectedPageURL: session.webView.url) == .submitted)
         let fieldValue = try await session.evaluate(
             "document.querySelector('#code').value")
         let submitted = try await session.evaluate(

@@ -24,11 +24,26 @@ struct AutomaticMFAFallbackTests {
         return session
     }
 
-    @Test func automaticLoginUsesKeyboardWhenMFAFieldIsMissingFromDOMQueries() async throws {
+    @Test(arguments: [false, true])
+    func automaticLoginUsesKeyboardWhenMFAFieldIsMissingFromDOMQueries(delayedContinue: Bool) async throws {
         let session = try await fixture("""
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action 'none'">
         <a id="before" href="#">OpenAI</a>
-        <form id="mfa"><input id="code"><button>Continue</button></form>
+        <form id="mfa"><input id="code"><button id="primary">Continue</button></form>
         <script>
+          if (\(delayedContinue)) {
+            const field = document.querySelector('#code');
+            const primary = document.querySelector('#primary');
+            window.clicks = 0;
+            primary.addEventListener('click', () => window.clicks++);
+            field.addEventListener('keydown', event => {
+              if (event.key === 'Enter') event.preventDefault();
+            });
+            field.addEventListener('input', () => {
+              primary.disabled = true;
+              if (field.value.length === 6) setTimeout(() => { primary.disabled = false; }, 400);
+            });
+          }
           document.querySelector('#mfa').addEventListener('submit', event => {
             event.preventDefault();
             document.body.dataset.submits = String(Number(document.body.dataset.submits || 0) + 1);
@@ -54,7 +69,10 @@ struct AutomaticMFAFallbackTests {
             initialProof: .init(passwordSubmitted: true, pendingOTPSubmitted: false),
             requireExplicitProof: true, loginTimeoutSeconds: 1, automaticallyWaitForTransitions: true)
 
-        #expect(try await session.evaluate("document.body.dataset.submits") as? String == "1")
+        if delayedContinue {
+            #expect(try await session.evaluate("window.clicks") as? Int == 1)
+        }
+        #expect(try await session.evaluate("document.body.dataset.submits || '0'") as? String == "1")
         #expect(try await session.evaluate("/^\\d{6}$/.test(document.body.dataset.code || '')") as? Bool == true)
         guard case .manual(_, let proof) = result else {
             Issue.record("Submitted fixture must await authentication in the same MFA session")
@@ -62,6 +80,40 @@ struct AutomaticMFAFallbackTests {
         }
         #expect(proof.pendingOTPSubmitted)
         #expect(!proof.isSufficient)
+    }
+
+    @Test func cancellingKeyboardMFAAfterInputPreventsDelayedContinue() async throws {
+        let session = try await fixture("""
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action 'none'">
+        <form><input id="code"><button disabled>Continue</button></form>
+        <script>
+          window.actions = 0;
+          document.querySelector('button').addEventListener('click', () => window.actions++);
+          document.querySelector('form').addEventListener('submit', event => {
+            event.preventDefault();
+            window.actions++;
+          });
+        </script>
+        """)
+        let url = try #require(session.webView.url)
+        let window = NSWindow(contentRect: session.webView.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = session.webView
+        defer { window.orderOut(nil); window.contentView = nil }
+        session.setVisible(true)
+        _ = try await session.evaluate("document.querySelector('#code').focus()")
+
+        let submission = Task { await session.submitMFAUsingKeyboard("123456", expectedPageURL: url) }
+        defer { submission.cancel() }
+        let filled = "document.querySelector('#code').value === '123456'"
+        for _ in 0..<100 {
+            if try await session.evaluate(filled) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(try await session.evaluate(filled) as? Bool == true)
+        session.cancelLoading()
+        _ = try await session.evaluate("document.querySelector('button').disabled = false")
+        #expect(await submission.value != .submitted)
+        #expect(try await session.evaluate("window.actions") as? Int == 0)
     }
 
     @Test func automaticLoginWaitsForDelayedMFAFieldWhenBrowserIsNotMounted() async throws {

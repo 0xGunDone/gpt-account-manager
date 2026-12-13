@@ -325,10 +325,6 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         case ready
     }
 
-    private enum MFASubmissionStep: String {
-        case probe, fill, submit
-    }
-
     enum ControlResult: String {
         case notFound
         case ambiguous
@@ -3210,6 +3206,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                     return .failure("Stopped")
                 }
                 let otpPageURL = session.webView.url
+                guard otpPageURL == pageURL else { continue }
                 let isMFAChallenge = otpPageURL?.host?.lowercased() == "auth.openai.com" &&
                     otpPageURL?.path.lowercased().hasPrefix("/mfa-challenge/") == true
                 if (subscriptionCheck || requireExplicitProof || externalMail != nil) && !isMFAChallenge { continue }
@@ -3222,6 +3219,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                     }
                 }
                 let code = try TOTPService.code(secret: secret)
+                let otpGeneration = session.cancellationGeneration
                 var otpResult = try await submitAuthenticationOTP(value: code, in: session,
                                                                   expectedPageURL: subscriptionCheck || externalMail != nil ? otpPageURL : recoveryPageURL)
                 if subscriptionCheck || externalMail != nil, otpPageURL != session.webView.url, otpResult != .submitted { continue }
@@ -3232,9 +3230,11 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                     if !automaticallyWaitForTransitions {
                         _ = await session.waitUntilAttached(seconds: 2)
                     }
-                    if await session.submitMFAUsingKeyboard(code) {
-                        otpResult = .submitted
-                    } else if !automaticallyWaitForTransitions {
+                    guard !operationIsCancelled, otpGeneration == session.cancellationGeneration else {
+                        return .failure("Stopped")
+                    }
+                    otpResult = await session.submitMFAUsingKeyboard(code, expectedPageURL: otpPageURL)
+                    if otpResult != .submitted, !automaticallyWaitForTransitions {
                         return .manual(
                             "Не удалось автоматически отправить код 2FA. Откройте поле в браузере и продолжите.",
                             proof)
@@ -3403,19 +3403,16 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         expectedPageURL: URL? = nil
     ) async throws -> FormResult {
         if let expectedPageURL, session.webView.url != expectedPageURL { return .notFound }
-        var selectors = otpSelectors
         let isMFAChallenge = session.webView.url?.host?.lowercased() == "auth.openai.com" &&
             session.webView.url?.path.lowercased().hasPrefix("/mfa-challenge/") == true
         if isMFAChallenge {
-            selectors.append("input:not([type='hidden'])")
             return try await fillAndClickMFAChallenge(
-                selectors: selectors,
                 value: value,
                 in: session,
                 expectedPageURL: expectedPageURL)
         }
         return try await fillAndSubmit(
-            selectors: selectors,
+            selectors: otpSelectors,
             value: value,
             context: .authentication,
             in: session,
@@ -3423,7 +3420,6 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
     }
 
     private func fillAndClickMFAChallenge(
-        selectors: [String],
         value: String,
         in session: BrowserSession,
         expectedPageURL: URL? = nil
@@ -3435,20 +3431,13 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
               expectedPageURL == nil || pageURL == expectedPageURL
         else { throw BrowserSessionError.untrustedOrigin }
         let generation = session.cancellationGeneration
-        let attemptJSON = try Self.json(UUID().uuidString)
-        let selectorsJSON = try Self.json(selectors)
-        let valueJSON = try Self.json(value)
-        let pageURLJSON = try Self.json(pageURL.absoluteString)
-        func script(_ step: MFASubmissionStep) -> String {
-            Self.mfaChallengeScript(selectorsJSON: selectorsJSON, valueJSON: valueJSON,
-                                    pageURLJSON: pageURLJSON, attemptJSON: attemptJSON, step: step)
-        }
+        let form = try AuthenticatorChallengeForm(pageURL: pageURL, code: value)
         func checkCancellation() throws {
             try Task.checkCancellation()
             guard !operationIsCancelled, generation == session.cancellationGeneration,
                   session.webView === view else { throw CancellationError() }
         }
-        let probeScript = script(.probe)
+        let probeScript = form.script(.probe)
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(2))
 
@@ -3477,13 +3466,13 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 }
                 try checkCancellation()
                 guard view.url == pageURL else { return .notFound }
-                let filled = try await run(script(.fill))
+                let filled = try await run(form.script(.fill))
                 if filled == "submitted" { return .submitted }
                 guard filled == "filled" else { return .ambiguous }
 
                 // Input can trigger a render that replaces or disables Continue.
                 // Once filled, never fall back to another way to enter or send the code.
-                let submitScript = script(.submit)
+                let submitScript = form.script(.submit)
                 let submitDeadline = clock.now.advanced(by: .seconds(2))
                 while clock.now < submitDeadline {
                     try await Task.sleep(for: .milliseconds(50))
@@ -3506,125 +3495,6 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
             try? await Task.sleep(for: .milliseconds(100))
         }
         return .notFound
-    }
-
-    private static func mfaChallengeScript(
-        selectorsJSON: String,
-        valueJSON: String,
-        pageURLJSON: String,
-        attemptJSON: String,
-        step: MFASubmissionStep
-    ) -> String {
-        """
-        (() => {
-          const expectedPageURL = \(pageURLJSON);
-          const samePage = () => {
-            try {
-              return window.top.location.href === expectedPageURL &&
-                window.origin === window.top.origin;
-            } catch { return false; }
-          };
-          if (!samePage()) return "notFound";
-          const step = "\(step.rawValue)";
-          const attemptID = \(attemptJSON);
-          const attempt = document.__gptamMFASubmission;
-          if (step === "submit" && attempt?.id !== attemptID) return "ambiguous";
-          if (step === "submit" && attempt.sent) return "submitted";
-          const selectors = \(selectorsJSON);
-          const roots = [];
-          const collectRoots = root => {
-            roots.push(root);
-            for (const element of root.querySelectorAll("*")) {
-              const view = element.ownerDocument?.defaultView || window;
-              const shadowRoot = element.shadowRoot ||
-                view.__gptAccountManagerShadowRoot?.(element);
-              if (shadowRoot) collectRoots(shadowRoot);
-            }
-          };
-          collectRoots(document);
-          const visible = element => {
-            const view = element.ownerDocument?.defaultView || window;
-            const style = view.getComputedStyle(element);
-            const rect = element.getBoundingClientRect();
-            return element.isConnected && style.visibility === "visible" && style.display !== "none" &&
-              rect.width > 0 && rect.height > 0 && !element.closest('[hidden], [inert], [aria-hidden="true"]');
-          };
-          const enabled = element => !element.matches(':disabled, [aria-disabled="true"]');
-          const fields = [...new Set(selectors.flatMap(selector =>
-            roots.flatMap(root => [...root.querySelectorAll(selector)])))].filter(element =>
-              visible(element) && ["text", "tel", "number"].includes(element.type) && !element.readOnly);
-          if (fields.length === 0) return "notFound";
-          if (fields.length !== 1) return "ambiguous";
-          const field = fields[0];
-          const form = field.form;
-          const scope = form || field.getRootNode();
-          const owns = element => form
-            ? element.form === form || (!element.form && element.closest("form") === form)
-            : !element.form && !element.closest("form") && element.getRootNode() === scope;
-          const isContinue = element => {
-            if (!element.matches?.("button, [role='button'], input[type='button'], input[type='submit']")) return false;
-            const label = String(element.innerText || element.value || element.getAttribute("aria-label") || "")
-              .replace(/\\s+/g, " ").trim().toLowerCase();
-            return label === "continue" || label === "продолжить";
-          };
-          const controls = roots.flatMap(root => [...root.querySelectorAll(
-            "button, [role='button'], input[type='button'], input[type='submit']")])
-            .filter(element => visible(element) && owns(element) && isContinue(element));
-          if (controls.length === 0 && !form) return "noForm";
-          if (controls.length > 1) return "ambiguous";
-          const button = controls[0];
-          const sameOrigin = url => {
-            if (!url) return true;
-            try {
-              const target = new URL(url, document.baseURI);
-              return target.origin === window.top.origin && !target.username && !target.password;
-            } catch { return false; }
-          };
-          if (!sameOrigin(form?.getAttribute("action")) || !sameOrigin(button?.getAttribute("formaction")) ||
-              button?.hasAttribute("href")) return "ambiguous";
-          if (step === "probe") return "ready";
-          if (step === "fill") {
-            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-            if (!setter || !enabled(field) || (field.value && field.value !== \(valueJSON))) return "ambiguous";
-            if (attempt?.field === field && attempt.form === form) return attempt.sent ? "submitted" : "ambiguous";
-            attempt?.listeners.abort();
-            const state = {id: attemptID, field, form, hadButton: Boolean(button), sent: false,
-              listeners: new AbortController()};
-            document.__gptamMFASubmission = state;
-            const options = {capture: true, signal: state.listeners.signal};
-            const sent = () => {
-              state.sent = true;
-              state.listeners.abort();
-            };
-            (form?.getRootNode() || scope).addEventListener("submit", event => {
-              if (event.target === form) sent();
-            }, options);
-            scope.addEventListener("click", event => {
-              if (event.composedPath().some(element => isContinue(element) && owns(element))) sent();
-            }, options);
-            setTimeout(() => state.listeners.abort(), 2500);
-            if (field.value !== \(valueJSON)) {
-              setter.call(field, \(valueJSON));
-              field.dispatchEvent(new Event("input", {bubbles: true}));
-              if (!state.sent && samePage() && field.isConnected) {
-                field.dispatchEvent(new Event("change", {bubbles: true}));
-              }
-            }
-            return state.sent ? "submitted" : "filled";
-          }
-          if (attempt.field !== field || attempt.form !== form || field.value !== \(valueJSON) ||
-              !enabled(field) || !field.validity.valid) return "ambiguous";
-          if (button ? !enabled(button) : attempt.hadButton) return "waiting";
-          if (!button && [...form.elements].some(element => element.type === "submit" || element.type === "image")) {
-            return "waiting";
-          }
-          attempt.sent = true;
-          attempt.listeners.abort();
-          if (button) button.click();
-          else form.requestSubmit();
-          return "submitted";
-        })()
-        """
     }
 
     func fillAndSubmit(
@@ -4987,15 +4857,19 @@ extension ChatGPTAutomation {
                         deadline = clock.now.advanced(by: .seconds(60))
                         await waitAfterSubmission(in: session); continue
                     }
-                } else if session.webView.url?.host == "auth.openai.com", path.hasPrefix("/mfa-challenge/"),
+                } else if let pageURL = session.webView.url, pageURL.host == "auth.openai.com",
+                          pageURL.path.lowercased() == path, path.hasPrefix("/mfa-challenge/"),
                           passwordReauthenticationStages[account.id]?.contains(path) != true {
+                    let otpGeneration = session.cancellationGeneration
                     let delay = TOTPService.safeSubmissionDelay()
                     if delay > 0 { try await Task.sleep(for: .seconds(delay + 0.15)) }
-                    guard !operationIsCancelled else { return .failure("Stopped") }
+                    guard !operationIsCancelled, otpGeneration == session.cancellationGeneration else { return .failure("Stopped") }
                     let code = try TOTPService.code(secret: account.totpSecret)
-                    var result = try await submitAuthenticationOTP(value: code, in: session)
-                    if Self.needsKeyboardMFAFallback(url: session.webView.url, formResult: result),
-                       await session.submitMFAUsingKeyboard(code) { result = .submitted }
+                    var result = try await submitAuthenticationOTP(value: code, in: session, expectedPageURL: pageURL)
+                    if Self.needsKeyboardMFAFallback(url: session.webView.url, formResult: result) {
+                        guard !operationIsCancelled, otpGeneration == session.cancellationGeneration else { return .failure("Stopped") }
+                        result = await session.submitMFAUsingKeyboard(code, expectedPageURL: pageURL)
+                    }
                     if result == .submitted {
                         passwordReauthenticationStages[account.id, default: []].insert(path)
                         deadline = clock.now.advanced(by: .seconds(60))
@@ -5157,14 +5031,18 @@ extension ChatGPTAutomation {
                         continue
                     }
                 }
-                if passwordSubmitted && !otpSubmitted && session.webView.url?.host?.lowercased() == "auth.openai.com" && path.hasPrefix("/mfa-challenge/") {
+                if passwordSubmitted, !otpSubmitted,
+                   let pageURL = session.webView.url, pageURL.host?.lowercased() == "auth.openai.com",
+                   pageURL.path.lowercased() == path, path.hasPrefix("/mfa-challenge/") {
                     let delay = TOTPService.safeSubmissionDelay()
                     if delay > 0 { try await Task.sleep(for: .seconds(delay + 0.15)) }
                     guard !operationIsCancelled, generation == session.cancellationGeneration else { return .failure("Stopped") }
                     let code = try TOTPService.code(secret: account.totpSecret)
-                    var result = try await submitAuthenticationOTP(value: code, in: session)
-                    if Self.needsKeyboardMFAFallback(url: session.webView.url, formResult: result),
-                       await session.submitMFAUsingKeyboard(code) { result = .submitted }
+                    var result = try await submitAuthenticationOTP(value: code, in: session, expectedPageURL: pageURL)
+                    if Self.needsKeyboardMFAFallback(url: session.webView.url, formResult: result) {
+                        guard !operationIsCancelled, generation == session.cancellationGeneration else { return .failure("Stopped") }
+                        result = await session.submitMFAUsingKeyboard(code, expectedPageURL: pageURL)
+                    }
                     if result == .submitted {
                         otpSubmitted = true
                         deadline = clock.now.advanced(by: .seconds(60))

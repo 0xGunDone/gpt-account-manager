@@ -184,8 +184,9 @@ final class CodexAccAuthorization {
             let code = try TOTPService.code(secret: account.totpSecret)
             let result = try await browser.submitAuthenticationOTP(value: code, in: session, expectedPageURL: url)
             submitted = result == .submitted
-            if session.webView.url == url, ChatGPTAutomation.needsKeyboardMFAFallback(url: url, formResult: result) {
-                submitted = await session.submitMFAUsingKeyboard(code)
+            if attempt.generation == session.cancellationGeneration,
+               ChatGPTAutomation.needsKeyboardMFAFallback(url: url, formResult: result) {
+                submitted = await session.submitMFAUsingKeyboard(code, expectedPageURL: url) == .submitted
             }
         default:
             switch try await CodexConsentForm.advance(email: account.email, in: session) {

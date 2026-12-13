@@ -8,8 +8,8 @@ private final class KeyboardSubmissionGate {
     // Keep native keyboard submission exclusive on the shared responder chain.
     private var occupied = false
 
-    func withPermit(_ operation: () async -> Bool) async -> Bool {
-        guard await acquire() else { return false }
+    func withPermit<Result>(or fallback: Result, _ operation: () async -> Result) async -> Result {
+        guard await acquire() else { return fallback }
         defer { occupied = false }
         return await operation()
     }
@@ -574,7 +574,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             let result = try? await evaluate(script)
             return current() && target.window === window && result as? Bool == true
         }
-        return await Self.keyboardSubmissionGate.withPermit {
+        return await Self.keyboardSubmissionGate.withPermit(or: false) {
             guard current(), target.window === window, await checked("return true;"), current() else { return false }
             let previousResponder = window.firstResponder
             guard window.makeFirstResponder(target) else { return false }
@@ -654,48 +654,63 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     const hidden = hiddenDates[0];
     """#
 
-    /// Last-resort OTP input for the real MFA page when WebKit accessibility can
-    /// focus the field but the page DOM temporarily exposes no input element.
-    /// The caller must already have verified the trusted MFA origin.
+    /// Use native input for an authenticator field that only becomes available on focus.
     @discardableResult
-    func submitMFAUsingKeyboard(_ value: String) async -> Bool {
+    func submitMFAUsingKeyboard(_ value: String, expectedPageURL: URL?) async -> ChatGPTAutomation.FormResult {
+        let target = webView
+        let generation = cancellationGeneration
         guard value.count == 6,
-              value.allSatisfy(\.isNumber),
+              value.utf8.allSatisfy({ (48...57).contains($0) }),
               isVisible,
-              webView.window != nil,
-              TrustedChatGPTOrigin.allowsAuthentication(webView.url),
-              webView.url?.host?.lowercased() == "auth.openai.com",
-              webView.url?.path.lowercased().hasPrefix("/mfa-challenge/") == true,
-              let window = webView.window
-        else { return false }
+              let pageURL = expectedPageURL, target.url == pageURL, TrustedChatGPTOrigin.allowsAuthentication(pageURL),
+              pageURL.host?.lowercased() == "auth.openai.com", pageURL.path.lowercased().hasPrefix("/mfa-challenge/"),
+              let window = target.window,
+              let form = try? AuthenticatorChallengeForm(pageURL: pageURL, code: value)
+        else { return .notFound }
 
-        return await Self.keyboardSubmissionGate.withPermit {
-            guard !Task.isCancelled,
-                  isVisible,
-                  webView.window === window,
-                  TrustedChatGPTOrigin.allowsAuthentication(webView.url),
-                  webView.url?.host?.lowercased() == "auth.openai.com",
-                  webView.url?.path.lowercased().hasPrefix("/mfa-challenge/") == true
-            else { return false }
+        func current() -> Bool {
+            !Task.isCancelled && cancellationGeneration == generation && webView === target &&
+                isVisible && target.window === window && target.url == pageURL
+        }
+
+        return await Self.keyboardSubmissionGate.withPermit(or: .notFound) {
+            guard current() else { return .notFound }
             isSubmittingMFAWithKeyboard = true
             defer { isSubmittingMFAWithKeyboard = false }
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.makeKey()
-            guard window.makeFirstResponder(webView) else { return false }
-            guard sendKey("\t", keyCode: 48, to: webView, in: window) else { return false }
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled else { return false }
-            if !insertText(value, into: webView) {
-                guard sendDigits(value, to: webView, in: window) else { return false }
+            guard window.makeFirstResponder(target) else { return .notFound }
+            let prepareScript = form.script(.prepareKeyboard)
+            var prepared = (try? await evaluate(prepareScript)) as? String
+            if prepared == "notFound", current(),
+               sendKey("\t", keyCode: 48, to: target, in: window) {
+                try? await Task.sleep(for: .milliseconds(180))
+                guard current() else { return .notFound }
+                prepared = (try? await evaluate(prepareScript)) as? String
             }
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled, sendKey("\r", keyCode: 36, to: webView, in: window) else { return false }
-            // Keep the shared keyboard slot until WebKit has consumed the
-            // synthetic submit event; otherwise the next session can steal
-            // focus while this form is still dispatching its submit handler.
-            try? await Task.sleep(for: .milliseconds(250))
-            return !Task.isCancelled
+            guard current() else { return .notFound }
+            switch prepared {
+            case "ready": break
+            case "notFound": return .notFound
+            case "noForm": return .noForm
+            default: return .ambiguous
+            }
+            guard insertText(value, into: target) || sendDigits(value, to: target, in: window) else { return .ambiguous }
+
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(2))
+            let submitScript = form.script(.submit)
+            while clock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard current() else { return .ambiguous }
+                switch (try? await evaluate(submitScript)) as? String {
+                case "submitted": return .submitted
+                case "waiting": continue
+                default: return .ambiguous
+                }
+            }
+            return .ambiguous
         }
     }
 

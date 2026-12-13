@@ -700,9 +700,13 @@ final class EmailChangeAutomation: EmailChanging {
         guard session.webView.url == challengeURL else { return false }
         let code = try TOTPService.code(secret: account.totpSecret)
         let sent = try await submitOnce(in: session, generation: generation) {
+            let browserGeneration = session.cancellationGeneration
             let result = try await EmailChangeForm.submitAuthenticatorCode(code, expectedPageURL: challengeURL, in: session)
             if ChatGPTAutomation.needsKeyboardMFAFallback(url: session.webView.url, formResult: result) {
-                return await session.submitMFAUsingKeyboard(code)
+                guard generation == cancellationGeneration, browserGeneration == session.cancellationGeneration else {
+                    throw CancellationError()
+                }
+                return await session.submitMFAUsingKeyboard(code, expectedPageURL: challengeURL) == .submitted
             }
             return result == .submitted
         }
