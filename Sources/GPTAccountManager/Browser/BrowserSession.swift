@@ -698,20 +698,90 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             }
             guard insertText(value, into: target) || sendDigits(value, to: target, in: window) else { return .ambiguous }
 
-            let clock = ContinuousClock()
-            let deadline = clock.now.advanced(by: .seconds(2))
-            let submitScript = form.script(.submit)
-            while clock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(50))
-                guard current() else { return .ambiguous }
-                switch (try? await evaluate(submitScript)) as? String {
-                case "submitted": return .submitted
-                case "waiting": continue
-                default: return .ambiguous
-                }
-            }
-            return .ambiguous
+            return (try? await finishAuthenticatorSubmission(form, on: pageURL)) ?? .ambiguous
         }
+    }
+
+    func finishAuthenticatorSubmission(
+        _ form: AuthenticatorChallengeForm, on pageURL: URL, in frame: WKFrameInfo? = nil
+    ) async throws -> ChatGPTAutomation.FormResult {
+        let target = webView
+        let generation = cancellationGeneration
+        func checkCancellation() throws {
+            try Task.checkCancellation()
+            guard target === webView, generation == cancellationGeneration else { throw CancellationError() }
+        }
+        func run(_ script: String) async throws -> Any {
+            if let frame { return try await evaluate(script, in: frame) }
+            return try await evaluate(script)
+        }
+        let window = target.window
+        let usePointer = frame == nil && isVisible && window?.isKeyWindow == true && !target.visibleRect.isEmpty &&
+            !target.isHiddenOrHasHiddenAncestor && target.bounds.width > 1 && target.bounds.height > 1
+        let activateScript = form.script(.submit, pressesVisibleButton: usePointer)
+        let receiptScript = form.script(.receipt)
+        let clock = ContinuousClock()
+        var deadline = clock.now.advanced(by: .seconds(2))
+        var awaitingReceipt = false
+        while clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            try checkCancellation()
+            if target.url != pageURL {
+                return awaitingReceipt && TrustedChatGPTOrigin.allowsAuthentication(target.url) ? .submitted : .ambiguous
+            }
+            let result: Any
+            do {
+                result = try await run(awaitingReceipt ? receiptScript : activateScript)
+            } catch {
+                try checkCancellation()
+                if awaitingReceipt, target.url != pageURL, TrustedChatGPTOrigin.allowsAuthentication(target.url) {
+                    return .submitted
+                }
+                throw error
+            }
+            try checkCancellation()
+            switch result as? String {
+            case "submitted": return .submitted
+            case "waiting": continue
+            case "awaiting": break
+            default:
+                guard !awaitingReceipt, target.url == pageURL, isVisible, let window,
+                      target.window === window, window.isKeyWindow, let point = result as? [String: Double],
+                      pressAuthenticatorButton(point, in: target, window: window)
+                else { return .ambiguous }
+            }
+            awaitingReceipt = true
+            deadline = clock.now.advanced(by: .seconds(2))
+        }
+        return .ambiguous
+    }
+
+    private func pressAuthenticatorButton(_ point: [String: Double], in target: WKWebView, window: NSWindow) -> Bool {
+        guard window.isKeyWindow, let x = point["x"], let y = point["y"],
+              let width = point["width"], let height = point["height"], width > 1, height > 1,
+              x.isFinite, y.isFinite, width.isFinite, height.isFinite,
+              x >= 0, x < width, y >= 0, y < height,
+              let contentView = window.contentView else { return false }
+        let bounds = target.bounds
+        let local = NSPoint(x: bounds.minX + x * bounds.width / width,
+                            y: bounds.minY + (target.isFlipped ? y : height - y) * bounds.height / height)
+        guard target.visibleRect.contains(local) else { return false }
+        let location = target.convert(local, to: nil)
+        let hitLocation = contentView.superview?.convert(location, from: nil) ?? location
+        guard let hit = contentView.hitTest(hitLocation), hit === target || hit.isDescendant(of: target) else { return false }
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [],
+                                           timestamp: timestamp, windowNumber: window.windowNumber,
+                                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: location, modifierFlags: [],
+                                         timestamp: timestamp, windowNumber: window.windowNumber,
+                                         context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
+        else { return false }
+        // The hit is already scoped to this WebView. Deliver the pair to its
+        // responder so AppKit cannot drop it when routing through the window.
+        hit.mouseDown(with: down)
+        hit.mouseUp(with: up)
+        return true
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

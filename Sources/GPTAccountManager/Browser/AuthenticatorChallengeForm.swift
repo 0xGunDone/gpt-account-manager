@@ -2,7 +2,7 @@ import Foundation
 
 struct AuthenticatorChallengeForm {
     enum Step: String {
-        case probe, fill, prepareKeyboard, submit
+        case probe, fill, prepareKeyboard, submit, receipt
     }
 
     private let parametersJSON: String
@@ -12,7 +12,7 @@ struct AuthenticatorChallengeForm {
         parametersJSON = String(decoding: try JSONEncoder().encode(parameters), as: UTF8.self)
     }
 
-    func script(_ step: Step) -> String {
+    func script(_ step: Step, pressesVisibleButton: Bool = false) -> String {
         """
         (() => {
           const [expectedPageURL, code, attemptID] = \(parametersJSON);
@@ -25,8 +25,12 @@ struct AuthenticatorChallengeForm {
           if (!samePage()) return "notFound";
           const step = "\(step.rawValue)";
           const attempt = document.__gptamMFASubmission;
-          if (step === "submit" && attempt?.id !== attemptID) return "ambiguous";
-          if (step === "submit" && attempt.sent) return "submitted";
+          if (step === "submit" || step === "receipt") {
+            if (attempt?.id !== attemptID) return "ambiguous";
+            if (attempt.sent) return "submitted";
+            if (step === "receipt") return "waiting";
+            if (attempt.activated) return "awaiting";
+          }
           const native = step === "prepareKeyboard" || (step === "submit" && attempt.usesKeyboard);
           const selectors = [
             "input[autocomplete='one-time-code']", "input[name*='otp' i]", "input[name='code']",
@@ -115,7 +119,7 @@ struct AuthenticatorChallengeForm {
             if (!native && !setter) return "ambiguous";
             attempt?.listeners.abort();
             const state = {id: attemptID, pageURL: expectedPageURL, field, form,
-              hadButton: Boolean(button), sent: false, usesKeyboard: native,
+              hadButton: Boolean(button), activated: false, sent: false, usesKeyboard: native,
               listeners: new AbortController()};
             document.__gptamMFASubmission = state;
             const options = {capture: true, signal: state.listeners.signal};
@@ -123,13 +127,17 @@ struct AuthenticatorChallengeForm {
               state.sent = true;
               state.listeners.abort();
             };
-            (form?.getRootNode() || scope).addEventListener("submit", event => {
+            const root = form?.getRootNode() || scope;
+            root.addEventListener("submit", event => {
               if (event.target === form) sent();
             }, options);
-            scope.addEventListener("click", event => {
-              if (event.composedPath().some(element => isContinue(element) && owns(element))) sent();
+            root.addEventListener("click", event => {
+              const target = event.composedPath().find(element => isContinue(element) && owns(element));
+              if (!target) return;
+              state.activated = true;
+              if (!form || target.type !== "submit") sent();
             }, options);
-            setTimeout(() => state.listeners.abort(), 2500);
+            setTimeout(() => state.listeners.abort(), 5500);
             if (native) return "ready";
             if (field.value !== code) {
               setter.call(field, code);
@@ -147,11 +155,26 @@ struct AuthenticatorChallengeForm {
           if (!button && [...form.elements].some(element => element.type === "submit" || element.type === "image")) {
             return "waiting";
           }
-          attempt.sent = true;
-          attempt.listeners.abort();
+          // A blur handler can commit the code, replace the button, or submit the form.
+          // Observe the result before attempting to press Continue.
+          if (field.getRootNode().activeElement === field) {
+            field.blur();
+            return "waiting";
+          }
+          if (\(pressesVisibleButton) && button && button.getRootNode() === document) {
+            button.scrollIntoView({block: "nearest", inline: "nearest"});
+            const rect = button.getBoundingClientRect();
+            const x = rect.left + rect.width / 2;
+            const y = rect.top + rect.height / 2;
+            const hit = document.elementFromPoint(x, y);
+            if (!hit || !button.contains(hit) || !field.isConnected || field.form !== form ||
+                !samePage() || !enabled(button)) return "waiting";
+            return {x, y, width: innerWidth, height: innerHeight};
+          }
+          attempt.activated = true;
           if (button) button.click();
           else form.requestSubmit();
-          return "submitted";
+          return attempt.sent ? "submitted" : "awaiting";
         })()
         """
     }

@@ -3220,6 +3220,9 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 }
                 let code = try TOTPService.code(secret: secret)
                 let otpGeneration = session.cancellationGeneration
+                if subscriptionCheck, isMFAChallenge {
+                    session.setOperationMessage("Вводится код 2FA…")
+                }
                 var otpResult = try await submitAuthenticationOTP(value: code, in: session,
                                                                   expectedPageURL: subscriptionCheck || externalMail != nil ? otpPageURL : recoveryPageURL)
                 if subscriptionCheck || externalMail != nil, otpPageURL != session.webView.url, otpResult != .submitted { continue }
@@ -3245,6 +3248,9 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                     continue
                 }
                 if otpResult == .ambiguous || otpResult == .noForm {
+                    if subscriptionCheck, isMFAChallenge {
+                        return .manual("Не удалось подтвердить отправку формы 2FA. Проверьте текущий экран входа.", proof)
+                    }
                     return .manual("The 2FA page is ambiguous. Continue in the browser.", proof)
                 }
                 if otpResult == .submitted {
@@ -3253,6 +3259,9 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                         deadline = min(limit, clock.now.advanced(by: .seconds(loginTimeoutSeconds)))
                     }
                     if isMFAChallenge { proof.pendingOTPSubmitted = true }
+                    if subscriptionCheck, isMFAChallenge {
+                        session.setOperationMessage("Ожидается результат подтверждения 2FA…")
+                    }
                     if requireExplicitProof {
                         session.setOperationMessage("Проверочный вход: новый код отправлен, ожидается подтверждение OpenAI…")
                         if automaticallyWaitForTransitions {
@@ -3329,6 +3338,11 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         }
         if subscriptionCheck, Self.isPasswordEmailCodeRoute(session.webView.url) {
             return .manual("Подтвердите вход в браузере, затем нажмите «Продолжить» в приложении.", proof)
+        }
+        if subscriptionCheck, proof.pendingOTPSubmitted,
+           session.webView.url?.host?.lowercased() == "auth.openai.com",
+           session.webView.url?.path.lowercased().hasPrefix("/mfa-challenge/") == true {
+            return .manual("Форма 2FA отправлена, но OpenAI не завершил вход. Проверьте текущий экран.", proof)
         }
         return .manual("Automatic login timed out. Continue in the browser.", proof)
     }
@@ -3460,31 +3474,18 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
             if readyCount > 1 { return .ambiguous }
             if readyCount == 1 {
                 let frame = readyChildren.first?.frame
-                func run(_ script: String) async throws -> String? {
-                    if let frame { return try await session.evaluate(script, in: frame) as? String }
-                    return try await session.evaluate(script) as? String
-                }
                 try checkCancellation()
                 guard view.url == pageURL else { return .notFound }
-                let filled = try await run(form.script(.fill))
+                let fill = form.script(.fill)
+                let filled = if let frame {
+                    try await session.evaluate(fill, in: frame) as? String
+                } else {
+                    try await session.evaluate(fill) as? String
+                }
                 if filled == "submitted" { return .submitted }
                 guard filled == "filled" else { return .ambiguous }
-
-                // Input can trigger a render that replaces or disables Continue.
-                // Once filled, never fall back to another way to enter or send the code.
-                let submitScript = form.script(.submit)
-                let submitDeadline = clock.now.advanced(by: .seconds(2))
-                while clock.now < submitDeadline {
-                    try await Task.sleep(for: .milliseconds(50))
-                    try checkCancellation()
-                    guard view.url == pageURL else { return .ambiguous }
-                    switch try await run(submitScript) {
-                    case "submitted": return .submitted
-                    case "waiting": continue
-                    default: return .ambiguous
-                    }
-                }
-                return .ambiguous
+                try checkCancellation()
+                return try await session.finishAuthenticatorSubmission(form, on: pageURL, in: frame)
             }
             if main == .ambiguous || childStates.contains(where: { $0.state == .ambiguous }) {
                 return .ambiguous

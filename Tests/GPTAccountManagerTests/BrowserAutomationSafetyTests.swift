@@ -1368,6 +1368,34 @@ import WebKit
         #expect(try await session.evaluate("window.submissions") as? [String] == (mode == "replaceForm" ? [] : ["123456"]))
     }
 
+    @Test func mfaChallengeReportsCancelledContinueWithoutClickingAgain() async throws {
+        let session = try await fixtureSession("""
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action 'none'">
+            <form><input name="code" required><button type="submit">Continue</button></form>
+            <script>
+              window.clicks = 0;
+              window.submits = 0;
+              document.querySelector("button").addEventListener("click", event => {
+                event.preventDefault();
+                window.clicks++;
+              });
+              document.addEventListener("submit", event => {
+                event.preventDefault();
+                window.submits++;
+              });
+            </script>
+            """, baseURL: URL(string: "https://auth.openai.com/mfa-challenge/test")!)
+        try #require(session.webView.window == nil)
+        let automation = ChatGPTAutomation(sessionManager: WebSessionManager())
+
+        let result = try await automation.submitAuthenticationOTP(value: "123456", in: session)
+
+        #expect(result == .ambiguous)
+        #expect(try await session.evaluate("document.querySelector('input').value") as? String == "123456")
+        #expect(try await session.evaluate("window.clicks") as? Int == 1)
+        #expect(try await session.evaluate("window.submits") as? Int == 0)
+    }
+
     @Test func mfaChallengeSubmitsFieldWhenReactDoesNotUseAFormElement() async throws {
         let session = try await fixtureSession(
             """

@@ -5,6 +5,11 @@ import WebKit
 @testable import GPTAccountManager
 
 @MainActor
+private final class FixturePointerWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+}
+
+@MainActor
 @Suite(.serialized)
 struct AutomaticMFAFallbackTests {
     private let account = AccountRecord(credential: .init(
@@ -80,6 +85,50 @@ struct AutomaticMFAFallbackTests {
         }
         #expect(proof.pendingOTPSubmitted)
         #expect(!proof.isSufficient)
+    }
+
+    @Test func visibleContinueSubmitsTheCodeCommittedOnBlurOnce() async throws {
+        let session = try await fixture("""
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action 'none'">
+        <form>
+          <label>Code<input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+          <button type="submit">Continue</button>
+        </form>
+        <script>
+          const field = document.querySelector('input');
+          let committed = '';
+          window.presses = 0;
+          window.submissions = [];
+          field.addEventListener('blur', () => { committed = field.value; });
+          document.querySelector('button').addEventListener('pointerdown', () => window.presses++);
+          field.form.addEventListener('submit', event => {
+            event.preventDefault();
+            window.submissions.push(committed);
+          });
+        </script>
+        """)
+        let url = try #require(session.webView.url)
+        let window = FixturePointerWindow(contentRect: session.webView.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = session.webView
+        defer { session.cancelLoading(); window.orderOut(nil); window.contentView = nil }
+        session.setVisible(true)
+        window.makeKeyAndOrderFront(nil)
+        try #require(window.makeFirstResponder(session.webView))
+        _ = try await session.evaluate("field.focus()")
+        try #require(try await session.evaluate("document.activeElement === field") as? Bool == true)
+
+        let browser = ChatGPTAutomation(sessionManager: WebSessionManager())
+        let result = try await browser.submitAuthenticationOTP(value: "123456", in: session, expectedPageURL: url)
+
+        #expect(result == .submitted)
+        for _ in 0..<40 {
+            if try await session.evaluate("window.submissions.length > 0") as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let presses = try await session.evaluate("window.presses") as? Int
+        let submissions = try await session.evaluate("window.submissions") as? [String]
+        #expect(presses == 1)
+        #expect(submissions == ["123456"])
     }
 
     @Test func cancellingKeyboardMFAAfterInputPreventsDelayedContinue() async throws {
