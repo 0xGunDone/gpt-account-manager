@@ -96,10 +96,14 @@ struct AutomaticMFAFallbackTests {
         </form>
         <script>
           const field = document.querySelector('input');
+          let edited = '';
           let committed = '';
           window.presses = 0;
           window.submissions = [];
-          field.addEventListener('blur', () => { committed = field.value; });
+          field.addEventListener('input', event => {
+            if (event instanceof InputEvent && event.inputType === 'insertText') edited = field.value;
+          });
+          field.addEventListener('blur', () => { committed = edited; });
           document.querySelector('button').addEventListener('pointerdown', () => window.presses++);
           field.form.addEventListener('submit', event => {
             event.preventDefault();
@@ -114,9 +118,6 @@ struct AutomaticMFAFallbackTests {
         session.setVisible(true)
         window.makeKeyAndOrderFront(nil)
         try #require(window.makeFirstResponder(session.webView))
-        _ = try await session.evaluate("field.focus()")
-        try #require(try await session.evaluate("document.activeElement === field") as? Bool == true)
-
         let browser = ChatGPTAutomation(sessionManager: WebSessionManager())
         let result = try await browser.submitAuthenticationOTP(value: "123456", in: session, expectedPageURL: url)
 

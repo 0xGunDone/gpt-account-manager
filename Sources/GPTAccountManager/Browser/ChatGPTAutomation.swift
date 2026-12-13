@@ -3342,7 +3342,7 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         if subscriptionCheck, proof.pendingOTPSubmitted,
            session.webView.url?.host?.lowercased() == "auth.openai.com",
            session.webView.url?.path.lowercased().hasPrefix("/mfa-challenge/") == true {
-            return .manual("Форма 2FA отправлена, но OpenAI не завершил вход. Проверьте текущий экран.", proof)
+            return .manual("Вход не подтвердился после нажатия «Продолжить». Проверьте текущий экран.", proof)
         }
         return .manual("Automatic login timed out. Continue in the browser.", proof)
     }
@@ -3476,6 +3476,12 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
                 let frame = readyChildren.first?.frame
                 try checkCancellation()
                 guard view.url == pageURL else { return .notFound }
+                if frame == nil {
+                    let typed = await session.submitMFAUsingKeyboard(value, expectedPageURL: pageURL, focusDetectedField: true)
+                    if typed != .notFound { return typed }
+                    try checkCancellation()
+                    guard view.url == pageURL else { return .notFound }
+                }
                 let fill = form.script(.fill)
                 let filled = if let frame {
                     try await session.evaluate(fill, in: frame) as? String

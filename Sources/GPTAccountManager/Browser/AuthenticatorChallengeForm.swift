@@ -12,7 +12,7 @@ struct AuthenticatorChallengeForm {
         parametersJSON = String(decoding: try JSONEncoder().encode(parameters), as: UTF8.self)
     }
 
-    func script(_ step: Step, pressesVisibleButton: Bool = false) -> String {
+    func script(_ step: Step, pressesVisibleButton: Bool = false, focusDetectedField: Bool = false) -> String {
         """
         (() => {
           const [expectedPageURL, code, attemptID] = \(parametersJSON);
@@ -58,7 +58,7 @@ struct AuthenticatorChallengeForm {
           const isEditable = element => element instanceof HTMLInputElement &&
             ["text", "tel", "number"].includes(element.type) && visible(element) && !element.readOnly;
           let field;
-          if (native) {
+          if (native && !\(focusDetectedField)) {
             if (step === "submit") {
               field = attempt.field;
               if (!isEditable(field)) return "ambiguous";
@@ -138,7 +138,13 @@ struct AuthenticatorChallengeForm {
               if (!form || target.type !== "submit") sent();
             }, options);
             setTimeout(() => state.listeners.abort(), 5500);
-            if (native) return "ready";
+            if (native) {
+              if (\(focusDetectedField)) field.focus();
+              if (state.sent) return "submitted";
+              return field.isConnected && field.form === form && samePage() &&
+                field.getRootNode().activeElement === field && enabled(field) && field.value === ""
+                ? "ready" : "ambiguous";
+            }
             if (field.value !== code) {
               setter.call(field, code);
               field.dispatchEvent(new Event("input", {bubbles: true}));

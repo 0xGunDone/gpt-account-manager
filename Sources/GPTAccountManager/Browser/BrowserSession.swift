@@ -654,9 +654,11 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     const hidden = hiddenDates[0];
     """#
 
-    /// Use native input for an authenticator field that only becomes available on focus.
+    /// Type into the detected authenticator field, or locate it through keyboard focus.
     @discardableResult
-    func submitMFAUsingKeyboard(_ value: String, expectedPageURL: URL?) async -> ChatGPTAutomation.FormResult {
+    func submitMFAUsingKeyboard(
+        _ value: String, expectedPageURL: URL?, focusDetectedField: Bool = false
+    ) async -> ChatGPTAutomation.FormResult {
         let target = webView
         let generation = cancellationGeneration
         guard value.count == 6,
@@ -665,6 +667,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
               let pageURL = expectedPageURL, target.url == pageURL, TrustedChatGPTOrigin.allowsAuthentication(pageURL),
               pageURL.host?.lowercased() == "auth.openai.com", pageURL.path.lowercased().hasPrefix("/mfa-challenge/"),
               let window = target.window,
+              !focusDetectedField || (window.isKeyWindow && !target.visibleRect.isEmpty),
               let form = try? AuthenticatorChallengeForm(pageURL: pageURL, code: value)
         else { return .notFound }
 
@@ -674,23 +677,26 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         }
 
         return await Self.keyboardSubmissionGate.withPermit(or: .notFound) {
-            guard current() else { return .notFound }
+            guard current(), !focusDetectedField || window.isKeyWindow else { return .notFound }
             isSubmittingMFAWithKeyboard = true
             defer { isSubmittingMFAWithKeyboard = false }
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            window.makeKey()
+            if !focusDetectedField {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                window.makeKey()
+            }
             guard window.makeFirstResponder(target) else { return .notFound }
-            let prepareScript = form.script(.prepareKeyboard)
+            let prepareScript = form.script(.prepareKeyboard, focusDetectedField: focusDetectedField)
             var prepared = (try? await evaluate(prepareScript)) as? String
-            if prepared == "notFound", current(),
+            if prepared == "notFound", !focusDetectedField, current(),
                sendKey("\t", keyCode: 48, to: target, in: window) {
                 try? await Task.sleep(for: .milliseconds(180))
                 guard current() else { return .notFound }
                 prepared = (try? await evaluate(prepareScript)) as? String
             }
-            guard current() else { return .notFound }
+            guard current(), !focusDetectedField || window.isKeyWindow else { return .ambiguous }
             switch prepared {
+            case "submitted": return .submitted
             case "ready": break
             case "notFound": return .notFound
             case "noForm": return .noForm
