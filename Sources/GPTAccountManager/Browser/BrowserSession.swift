@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import OSLog
 import WebKit
 
 @MainActor
@@ -667,7 +668,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
               let pageURL = expectedPageURL, target.url == pageURL, TrustedChatGPTOrigin.allowsAuthentication(pageURL),
               pageURL.host?.lowercased() == "auth.openai.com", pageURL.path.lowercased().hasPrefix("/mfa-challenge/"),
               let window = target.window,
-              !focusDetectedField || (window.isKeyWindow && !target.visibleRect.isEmpty),
+              !focusDetectedField || (!target.isHiddenOrHasHiddenAncestor && target.bounds.width > 1 && target.bounds.height > 1),
               let form = try? AuthenticatorChallengeForm(pageURL: pageURL, code: value)
         else { return .notFound }
 
@@ -677,7 +678,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
         }
 
         return await Self.keyboardSubmissionGate.withPermit(or: .notFound) {
-            guard current(), !focusDetectedField || window.isKeyWindow else { return .notFound }
+            guard current() else { return .notFound }
             isSubmittingMFAWithKeyboard = true
             defer { isSubmittingMFAWithKeyboard = false }
             if !focusDetectedField {
@@ -694,7 +695,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
                 guard current() else { return .notFound }
                 prepared = (try? await evaluate(prepareScript)) as? String
             }
-            guard current(), !focusDetectedField || window.isKeyWindow else { return .ambiguous }
+            guard current() else { return .ambiguous }
             switch prepared {
             case "submitted": return .submitted
             case "ready": break
@@ -713,6 +714,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
     ) async throws -> ChatGPTAutomation.FormResult {
         let target = webView
         let generation = cancellationGeneration
+        let logger = Logger(subsystem: "local.wemakecode.gptaccountmanager", category: "authenticator")
         func checkCancellation() throws {
             try Task.checkCancellation()
             guard target === webView, generation == cancellationGeneration else { throw CancellationError() }
@@ -722,9 +724,7 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             return try await evaluate(script)
         }
         let window = target.window
-        let usePointer = frame == nil && isVisible && window?.isKeyWindow == true && !target.visibleRect.isEmpty &&
-            !target.isHiddenOrHasHiddenAncestor && target.bounds.width > 1 && target.bounds.height > 1
-        let activateScript = form.script(.submit, pressesVisibleButton: usePointer)
+        let activateScript = form.script(.submit, focusesContinue: frame == nil && isSubmittingMFAWithKeyboard)
         let receiptScript = form.script(.receipt)
         let clock = ContinuousClock()
         var deadline = clock.now.advanced(by: .seconds(2))
@@ -747,47 +747,23 @@ final class BrowserSession: NSObject, ObservableObject, WKNavigationDelegate, WK
             }
             try checkCancellation()
             switch result as? String {
+            case "continued":
+                logger.notice("Continue click observed.")
+                return .submitted
             case "submitted": return .submitted
             case "waiting": continue
             case "awaiting": break
-            default:
+            case "pressContinue":
                 guard !awaitingReceipt, target.url == pageURL, isVisible, let window,
-                      target.window === window, window.isKeyWindow, let point = result as? [String: Double],
-                      pressAuthenticatorButton(point, in: target, window: window)
+                      target.window === window, !target.isHiddenOrHasHiddenAncestor,
+                      sendKey(" ", keyCode: 49, to: target, in: window)
                 else { return .ambiguous }
+            default: return .ambiguous
             }
             awaitingReceipt = true
             deadline = clock.now.advanced(by: .seconds(2))
         }
         return .ambiguous
-    }
-
-    private func pressAuthenticatorButton(_ point: [String: Double], in target: WKWebView, window: NSWindow) -> Bool {
-        guard window.isKeyWindow, let x = point["x"], let y = point["y"],
-              let width = point["width"], let height = point["height"], width > 1, height > 1,
-              x.isFinite, y.isFinite, width.isFinite, height.isFinite,
-              x >= 0, x < width, y >= 0, y < height,
-              let contentView = window.contentView else { return false }
-        let bounds = target.bounds
-        let local = NSPoint(x: bounds.minX + x * bounds.width / width,
-                            y: bounds.minY + (target.isFlipped ? y : height - y) * bounds.height / height)
-        guard target.visibleRect.contains(local) else { return false }
-        let location = target.convert(local, to: nil)
-        let hitLocation = contentView.superview?.convert(location, from: nil) ?? location
-        guard let hit = contentView.hitTest(hitLocation), hit === target || hit.isDescendant(of: target) else { return false }
-        let timestamp = ProcessInfo.processInfo.systemUptime
-        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [],
-                                           timestamp: timestamp, windowNumber: window.windowNumber,
-                                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
-              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: location, modifierFlags: [],
-                                         timestamp: timestamp, windowNumber: window.windowNumber,
-                                         context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
-        else { return false }
-        // The hit is already scoped to this WebView. Deliver the pair to its
-        // responder so AppKit cannot drop it when routing through the window.
-        hit.mouseDown(with: down)
-        hit.mouseUp(with: up)
-        return true
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

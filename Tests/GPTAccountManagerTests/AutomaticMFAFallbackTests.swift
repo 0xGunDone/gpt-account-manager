@@ -5,11 +5,6 @@ import WebKit
 @testable import GPTAccountManager
 
 @MainActor
-private final class FixturePointerWindow: NSWindow {
-    override var isKeyWindow: Bool { true }
-}
-
-@MainActor
 @Suite(.serialized)
 struct AutomaticMFAFallbackTests {
     private let account = AccountRecord(credential: .init(
@@ -96,40 +91,37 @@ struct AutomaticMFAFallbackTests {
         </form>
         <script>
           const field = document.querySelector('input');
+          const button = document.querySelector('button');
           let edited = '';
           let committed = '';
-          window.presses = 0;
-          window.submissions = [];
+          window.actions = [];
           field.addEventListener('input', event => {
             if (event instanceof InputEvent && event.inputType === 'insertText') edited = field.value;
           });
           field.addEventListener('blur', () => { committed = edited; });
-          document.querySelector('button').addEventListener('pointerdown', () => window.presses++);
+          document.addEventListener('keydown', event => {
+            if (event.key === ' ') window.actions.push(event.target === button ? 'space' : 'wrong target');
+          });
+          button.addEventListener('click', () => window.actions.push('click'));
           field.form.addEventListener('submit', event => {
             event.preventDefault();
-            window.submissions.push(committed);
+            window.actions.push(event.submitter === button ? 'submit:' + committed : 'wrong submitter');
           });
         </script>
         """)
         let url = try #require(session.webView.url)
-        let window = FixturePointerWindow(contentRect: session.webView.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: session.webView.frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = session.webView
         defer { session.cancelLoading(); window.orderOut(nil); window.contentView = nil }
         session.setVisible(true)
-        window.makeKeyAndOrderFront(nil)
-        try #require(window.makeFirstResponder(session.webView))
+        try #require(session.webView.window === window && !window.isKeyWindow)
         let browser = ChatGPTAutomation(sessionManager: WebSessionManager())
         let result = try await browser.submitAuthenticationOTP(value: "123456", in: session, expectedPageURL: url)
 
         #expect(result == .submitted)
-        for _ in 0..<40 {
-            if try await session.evaluate("window.submissions.length > 0") as? Bool == true { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        let presses = try await session.evaluate("window.presses") as? Int
-        let submissions = try await session.evaluate("window.submissions") as? [String]
-        #expect(presses == 1)
-        #expect(submissions == ["123456"])
+        #expect(!window.isKeyWindow)
+        let actions = try await session.evaluate("window.actions") as? [String]
+        #expect(actions == ["space", "click", "submit:123456"])
     }
 
     @Test func cancellingKeyboardMFAAfterInputPreventsDelayedContinue() async throws {
