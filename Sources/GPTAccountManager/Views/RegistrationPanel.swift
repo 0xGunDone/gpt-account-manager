@@ -17,7 +17,7 @@ struct RegistrationPanel: View {
         store.accounts.first { $0.id == registration.accountID && $0.pendingRegistration != nil }
     }
 
-    private var availableEmails: [EmailAlias] { store.emailAliases.filter { $0.status == .available } }
+    private var availableEmails: [EmailAlias] { store.emailAliases.filter(\.isAvailable) }
 
     private var maximumCount: Int {
         let entered = email.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -129,7 +129,7 @@ struct RegistrationPanel: View {
                 .disabled(registration.isRunning || registration.hasPendingBatch)
                 .onAppear {
                     if email.isEmpty {
-                        email = store.emailAliases.first(where: { $0.status == .available })?.email ?? ""
+                        email = availableEmails.first?.email ?? ""
                     }
                 }
                 HStack {

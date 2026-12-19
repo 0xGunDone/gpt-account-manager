@@ -4,8 +4,22 @@ struct EmailAliasesView: View {
     let store: AccountStore
     let onClose: () -> Void
     var markingUsedDisabled = false
+    var removalDisabled = false
     @State private var text = ""
     @State private var message: String?
+    @State private var boundaryEmail = ""
+    @State private var removal: Removal?
+    @State private var confirmRemoval = false
+
+    private struct Removal {
+        let boundary: EmailAlias
+        let prefix: [EmailAlias]
+    }
+
+    private var boundary: EmailAlias? {
+        let email = boundaryEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.listedEmailAliases.first { $0.email.caseInsensitiveCompare(email) == .orderedSame }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -21,12 +35,23 @@ struct EmailAliasesView: View {
                 }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if let message { Text(message).font(.callout).foregroundStyle(.secondary) }
             }
-            List(store.emailAliases) { alias in
+            HStack {
+                TextField("Адрес, с которого оставить список", text: $boundaryEmail)
+                Button("Удалить всё выше") {
+                    if let boundary { prepareRemoval(above: boundary) }
+                }
+                .disabled(removalDisabled || boundary == nil)
+                if store.emailAliases.contains(where: { $0.isArchived == true }) {
+                    Button("Восстановить из архива") { restoreAliases() }
+                        .disabled(removalDisabled)
+                }
+            }
+            List(store.listedEmailAliases) { alias in
                 HStack {
                     Text(alias.email).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     Spacer()
                     Text(title(alias.status)).foregroundStyle(alias.status == .available ? Color.secondary : Color.orange)
-                    if alias.status == .available {
+                    if alias.isAvailable {
                         Button("Отметить использованной") {
                             do {
                                 try store.markEmailAliasUsed(id: alias.id)
@@ -45,13 +70,61 @@ struct EmailAliasesView: View {
                         }.buttonStyle(.borderless)
                     }
                 }
+                .contextMenu {
+                    Button("Удалить всё выше") { prepareRemoval(above: alias) }
+                        .disabled(removalDisabled)
+                }
             }.frame(minHeight: 200)
             if markingUsedDisabled {
                 Text("Ручная отметка доступна после завершения или сброса очереди регистрации.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack { Spacer(); Button("Готово", action: onClose).keyboardShortcut(.cancelAction) }
-        }.padding(24).frame(width: 820, height: 500)
+        }
+        .padding(24)
+        .frame(width: 820, height: 520)
+        .confirmationDialog("Удалить адреса выше выбранного?", isPresented: $confirmRemoval,
+                            titleVisibility: .visible, presenting: removal) { removal in
+            Button("Удалить \(removal.prefix.count) из списка", role: .destructive) {
+                removeAliases(removal)
+            }
+        } message: { removal in
+            Text("В архив уйдут \(removal.prefix.count) строк выше \(removal.boundary.email). Выбранный адрес останется в списке.")
+        }
+    }
+
+    private func prepareRemoval(above alias: EmailAlias) {
+        guard !removalDisabled else { return }
+        let listed = store.listedEmailAliases
+        guard let index = listed.firstIndex(where: { $0.id == alias.id }), index > 0 else {
+            message = "Выше выбранного адреса нет строк."
+            return
+        }
+        let prefix = Array(listed.prefix(upTo: index))
+        guard !prefix.contains(where: { $0.status == .reserved }) else {
+            message = "Выше выбранного адреса есть почта в работе."
+            return
+        }
+        removal = Removal(boundary: alias, prefix: prefix)
+        confirmRemoval = true
+    }
+
+    private func removeAliases(_ removal: Removal) {
+        guard !removalDisabled else { return }
+        do {
+            let count = try store.removeEmailAliasesAbove(id: removal.boundary.id, expectedPrefix: removal.prefix)
+            message = "Убрано в архив: \(count)"
+        } catch AccountStoreError.emailAliasRemovalBlocked {
+            message = "Список изменился. Выберите адрес заново."
+        } catch {
+            message = "Не удалось сохранить базу почт."
+        }
+    }
+
+    private func restoreAliases() {
+        guard !removalDisabled else { return }
+        do { message = "Восстановлено: \(try store.restoreArchivedEmailAliases())" }
+        catch { message = "Не удалось восстановить адреса." }
     }
 
     private func title(_ status: EmailAliasStatus) -> String {
@@ -82,7 +155,7 @@ struct EmailChangeControls: View {
     @State private var confirmingExit = false
     @State private var exitingChange: PendingEmailChange?
 
-    private var available: [EmailAlias] { aliases.filter { $0.status == .available } }
+    private var available: [EmailAlias] { aliases.filter(\.isAvailable) }
     private var target: String? { selectedAlias.isEmpty ? available.first?.email : selectedAlias }
 
     var body: some View {

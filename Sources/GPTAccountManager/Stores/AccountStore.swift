@@ -13,6 +13,7 @@ enum AccountStoreError: Error, Equatable {
     case accountBusy
     case invalidEmailAlias
     case emailAliasUnavailable
+    case emailAliasRemovalBlocked
     case emailChangeNotFound
     case invalidEmailChangeCheckpoint
     case emailChangeVerificationFailed
@@ -30,6 +31,7 @@ final class AccountStore {
     private(set) var accounts: [AccountRecord] = []
     private(set) var groups: [AccountGroup] = []
     private(set) var emailAliases: [EmailAlias] = []
+    var listedEmailAliases: [EmailAlias] { emailAliases.filter { $0.isArchived != true } }
     private(set) var deletedAccounts: [DeletedAccountSnapshot] = []
     var selectedID: UUID?
     let fileURL: URL
@@ -240,6 +242,9 @@ final class AccountStore {
               !name.isEmpty, !name.contains(where: \.isNewline), (18...100).contains(age),
               !password.isEmpty, !password.contains(where: \.isNewline)
         else { throw AccountStoreError.invalidRegistration }
+        guard !emailAliases.contains(where: {
+            $0.isArchived == true && $0.email.caseInsensitiveCompare(email) == .orderedSame
+        }) else { throw AccountStoreError.emailAliasUnavailable }
         guard !accounts.contains(where: {
             $0.email.caseInsensitiveCompare(email) == .orderedSame ||
             $0.pendingEmailChange?.newEmail.caseInsensitiveCompare(email) == .orderedSame
@@ -622,7 +627,7 @@ final class AccountStore {
         }
         let alias = emailAliases[index]
         if alias.status == .used { return }
-        guard alias.status == .available, alias.accountID == nil,
+        guard alias.isAvailable, alias.accountID == nil,
               !accounts.contains(where: {
                   $0.email.caseInsensitiveCompare(alias.email) == .orderedSame ||
                   $0.pendingEmailChange?.aliasID == id ||
@@ -636,12 +641,38 @@ final class AccountStore {
 
     func deleteAvailableEmailAlias(id: UUID) throws {
         guard let alias = emailAliases.first(where: { $0.id == id }),
-              alias.status == .available,
+              alias.isAvailable,
               !accounts.contains(where: { $0.pendingEmailChange?.aliasID == id })
         else { throw AccountStoreError.emailAliasUnavailable }
         try commit(groups: groups, accounts: accounts,
                    emailAliases: emailAliases.filter { $0.id != id },
                    selectedID: selectedID(for: accounts))
+    }
+
+    func removeEmailAliasesAbove(id: UUID, expectedPrefix: [EmailAlias]) throws -> Int {
+        let listed = listedEmailAliases
+        guard let index = listed.firstIndex(where: { $0.id == id }),
+              listed.prefix(upTo: index).elementsEqual(expectedPrefix),
+              !expectedPrefix.contains(where: { $0.status == .reserved })
+        else { throw AccountStoreError.emailAliasRemovalBlocked }
+
+        let ids = Set(expectedPrefix.map(\.id))
+        guard !ids.isEmpty else { return 0 }
+        var candidate = emailAliases
+        for index in candidate.indices where ids.contains(candidate[index].id) {
+            candidate[index].isArchived = true
+        }
+        try commit(groups: groups, accounts: accounts, emailAliases: candidate, selectedID: selectedID)
+        return ids.count
+    }
+
+    func restoreArchivedEmailAliases() throws -> Int {
+        var candidate = emailAliases
+        let archived = candidate.indices.filter { candidate[$0].isArchived == true }
+        guard !archived.isEmpty else { return 0 }
+        for index in archived { candidate[index].isArchived = nil }
+        try commit(groups: groups, accounts: accounts, emailAliases: candidate, selectedID: selectedID)
+        return archived.count
     }
 
     @discardableResult
@@ -655,7 +686,7 @@ final class AccountStore {
         else { throw AccountStoreError.accountBusy }
         let requestedEmail = try alias.map(normalizedEmailAlias)
         guard let aliasIndex = emailAliases.firstIndex(where: { candidate in
-            candidate.status == .available &&
+            candidate.isAvailable &&
             (requestedEmail == nil || candidate.email == requestedEmail) &&
             !accounts.contains(where: {
                 $0.email.caseInsensitiveCompare(candidate.email) == .orderedSame ||
@@ -707,7 +738,7 @@ final class AccountStore {
         }
         let requestedEmail = try alias.map(normalizedEmailAlias)
         guard let aliasIndex = emailAliases.firstIndex(where: { candidate in
-            candidate.status == .available && candidate.accountID == nil &&
+            candidate.isAvailable && candidate.accountID == nil &&
             (requestedEmail == nil || candidate.email == requestedEmail) &&
             emailAliases.filter({
                 $0.email.caseInsensitiveCompare(candidate.email) == .orderedSame
@@ -861,6 +892,7 @@ final class AccountStore {
         candidateAccounts[accountIndex].lastError = nil
         candidateAliases[aliasIndex].status = .reserved
         candidateAliases[aliasIndex].accountID = id
+        candidateAliases[aliasIndex].isArchived = nil
         try commit(groups: groups, accounts: candidateAccounts, emailAliases: candidateAliases,
                    selectedID: selectedID(for: candidateAccounts))
     }

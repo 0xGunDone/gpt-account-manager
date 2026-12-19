@@ -136,7 +136,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showEmailAliases) {
             EmailAliasesView(store: store, onClose: { showEmailAliases = false },
-                             markingUsedDisabled: registration.isRunning || registration.hasPendingBatch)
+                             markingUsedDisabled: registration.isRunning || registration.hasPendingBatch,
+                             removalDisabled: registration.isRunning || registration.hasPendingBatch ||
+                                coordinator.changingEmailAccountID != nil || !coordinator.emailQueueAccountIDs.isEmpty)
         }
         .sheet(isPresented: Binding(get: { tokenExportAccounts != nil }, set: { if !$0 { tokenExportAccounts = nil } })) {
             if let snapshot = tokenExportAccounts {

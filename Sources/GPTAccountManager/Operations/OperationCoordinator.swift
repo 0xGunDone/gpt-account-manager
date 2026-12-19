@@ -206,7 +206,7 @@ final class OperationCoordinator {
         }
         let occupiedEmails = Set(store.accounts.map { $0.email.lowercased() })
         let availableAliases = Set(store.emailAliases.filter {
-            $0.status == .available && !occupiedEmails.contains($0.email.lowercased())
+            $0.isAvailable && !occupiedEmails.contains($0.email.lowercased())
         }.map { $0.email.lowercased() })
         guard availableAliases.count >= ids.count else {
             message = "Недостаточно свободных алиасов: нужно \(ids.count), доступно \(availableAliases.count). Добавьте адреса в базу почт."

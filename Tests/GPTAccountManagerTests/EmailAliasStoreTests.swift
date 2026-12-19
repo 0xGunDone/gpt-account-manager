@@ -62,6 +62,106 @@ import Testing
         }
     }
 
+    @Test func archiveUsesVisibleOrderAndRetainsUsedAndFreeHistoryAcrossReload() throws {
+        let store = try populatedStore()
+        defer { try? FileManager.default.removeItem(at: store.fileURL.deletingLastPathComponent()) }
+        let accountID = try #require(store.accounts.first?.id)
+        let addresses = ["zulu", "bravo", "middle", "alpha", "yankee"].map { "\($0)@icloud.com" }
+        try store.importEmailAliases(addresses.joined(separator: "\n"))
+        try store.markEmailAliasUsed(id: store.emailAliases[1].id)
+        let original = store.listedEmailAliases
+        let accounts = store.accounts
+        #expect(original.map(\.email) == addresses)
+        let prefix = Array(original.prefix(2))
+        let tail = Array(original.dropFirst(2))
+        #expect(try store.removeEmailAliasesAbove(id: original[2].id, expectedPrefix: prefix) == 2)
+        #expect(store.listedEmailAliases == tail)
+        var archived = original
+        archived[0].isArchived = true
+        archived[1].isArchived = true
+        #expect(store.emailAliases == archived)
+        #expect(store.accounts == accounts)
+
+        let reloaded = AccountStore(fileURL: store.fileURL)
+        try reloaded.load()
+        #expect(reloaded.listedEmailAliases == tail)
+        #expect(reloaded.emailAliases == archived)
+        #expect(reloaded.emailAliases.filter(\.isAvailable) == tail)
+        #expect(try reloaded.removeEmailAliasesAbove(id: original[2].id, expectedPrefix: []) == 0)
+        #expect(try reloaded.importEmailAliases(addresses.joined(separator: " ").uppercased()) == 0)
+        for alias in prefix {
+            #expect(throws: AccountStoreError.emailAliasUnavailable) {
+                try reloaded.reserveEmailChange(id: accountID, alias: alias.email)
+            }
+            #expect(throws: AccountStoreError.emailAliasUnavailable) {
+                try reloaded.beginRegistration(email: alias.email.uppercased(), fullName: "Test User",
+                                               age: 24, password: "fixture")
+            }
+        }
+        #expect(try reloaded.reserveEmailChange(id: accountID).aliasID == original[2].id)
+        try reloaded.cancelUnsubmittedEmailChange(id: accountID)
+
+        // A second cleanup must consider only the rows still in the list.
+        #expect(try reloaded.removeEmailAliasesAbove(id: original[3].id, expectedPrefix: [original[2]]) == 1)
+        #expect(reloaded.listedEmailAliases == Array(original.suffix(2)))
+        #expect(try reloaded.restoreArchivedEmailAliases() == 3)
+        #expect(reloaded.listedEmailAliases == original)
+        let restored = AccountStore(fileURL: store.fileURL)
+        try restored.load()
+        #expect(restored.listedEmailAliases == original)
+        #expect(restored.emailAliases == original)
+        #expect(restored.emailAliases[0].isAvailable && !restored.emailAliases[1].isAvailable)
+        #expect(try restored.restoreArchivedEmailAliases() == 0)
+    }
+
+    @Test func staleOrReservedPrefixCannotPartiallyArchiveRows() throws {
+        let store = try populatedStore()
+        defer { try? FileManager.default.removeItem(at: store.fileURL.deletingLastPathComponent()) }
+        try store.importEmailAliases("first@icloud.com second@icloud.com anchor@icloud.com")
+        let original = store.listedEmailAliases
+        let anchor = original[2]
+        let prefix = Array(original.prefix(2))
+
+        @MainActor func expectBlocked(_ id: UUID, _ expected: [EmailAlias]) throws {
+            let aliases = store.emailAliases
+            let accounts = store.accounts
+            let bytes = try Data(contentsOf: store.fileURL)
+            #expect(throws: AccountStoreError.emailAliasRemovalBlocked) {
+                try store.removeEmailAliasesAbove(id: id, expectedPrefix: expected)
+            }
+            #expect(store.emailAliases == aliases && store.listedEmailAliases == aliases)
+            #expect(store.accounts == accounts)
+            #expect(try Data(contentsOf: store.fileURL) == bytes)
+        }
+
+        try expectBlocked(UUID(), prefix)
+        try expectBlocked(anchor.id, Array(prefix.reversed()))
+        try store.markEmailAliasUsed(id: prefix[0].id)
+        try expectBlocked(anchor.id, prefix)
+        let accountID = try #require(store.accounts.first?.id)
+        try store.reserveEmailChange(id: accountID, alias: prefix[1].email)
+        try expectBlocked(anchor.id, Array(store.listedEmailAliases.prefix(2)))
+    }
+
+    @Test func archivedAliasKeepsItsAbandonedChangeRecoverable() throws {
+        let store = try populatedStore()
+        defer { try? FileManager.default.removeItem(at: store.fileURL.deletingLastPathComponent()) }
+        let id = try #require(store.accounts.first?.id)
+        let change = try requestedChange(in: store, id: id)
+        try store.abandonEmailChange(id: id, operationID: change.operationID)
+        let aliases = store.listedEmailAliases
+        #expect(try store.removeEmailAliasesAbove(id: aliases[1].id, expectedPrefix: [aliases[0]]) == 1)
+        let reloaded = AccountStore(fileURL: store.fileURL)
+        try reloaded.load()
+        #expect(reloaded.accounts.first?.abandonedEmailChange == change)
+        #expect(reloaded.emailAliases.first?.accountID == id)
+        #expect(try reloaded.restoreArchivedEmailAliases() == 1)
+        try reloaded.restoreAbandonedEmailChange(id: id)
+        #expect(reloaded.accounts.first?.pendingEmailChange == change)
+        #expect(reloaded.emailAliases.first?.id == change.aliasID)
+        #expect(reloaded.emailAliases.first?.status == .reserved)
+    }
+
     @Test func importRejectsAddressAlreadyUsedByAccount() throws {
         let store = try populatedStore()
         try store.merge([.init(email: "taken@icloud.com", password: "p", totpSecret: "JBSWY3DPEHPK3PXP")])

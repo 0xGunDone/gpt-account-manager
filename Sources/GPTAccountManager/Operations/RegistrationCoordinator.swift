@@ -93,7 +93,7 @@ final class RegistrationCoordinator {
         let first = try availableEmail(email)
         var seen: Set<String> = [first]
         let others = store.emailAliases.compactMap { alias -> String? in
-            guard alias.status == .available, let value = try? availableEmail(alias.email),
+            guard alias.isAvailable, let value = try? availableEmail(alias.email),
                   seen.insert(value).inserted else { return nil }
             return value
         }
@@ -109,7 +109,7 @@ final class RegistrationCoordinator {
             $0.pendingEmailChange?.newEmail.caseInsensitiveCompare(normalized) == .orderedSame
         }) else { throw AccountStoreError.duplicateAccountEmail }
         guard !store.emailAliases.contains(where: {
-            $0.email.caseInsensitiveCompare(normalized) == .orderedSame && $0.status != .available
+            $0.email.caseInsensitiveCompare(normalized) == .orderedSame && !$0.isAvailable
         }) else { throw AccountStoreError.emailAliasUnavailable }
         return normalized
     }
@@ -136,7 +136,7 @@ final class RegistrationCoordinator {
         let normalized = try availableEmail(email)
         if requirePoolAlias {
             guard store.emailAliases.contains(where: {
-                $0.status == .available && $0.email.caseInsensitiveCompare(normalized) == .orderedSame
+                $0.isAvailable && $0.email.caseInsensitiveCompare(normalized) == .orderedSame
             }) else { throw AccountStoreError.emailAliasUnavailable }
         }
         let profile = Self.randomProfile()
@@ -218,7 +218,7 @@ final class RegistrationCoordinator {
             for email in tail {
                 guard (try? availableEmail(email)) == email,
                       (saved.completedCount + (saved.blockedAccountIDs?.count ?? 0) + (saved.skippedAccountIDs?.count ?? 0) == 0 && email == first) || store.emailAliases.contains(where: {
-                          $0.email == email && $0.status == .available
+                          $0.email == email && $0.isAvailable
                       }) else { throw RegistrationBatchError.invalidSavedBatch }
             }
         }

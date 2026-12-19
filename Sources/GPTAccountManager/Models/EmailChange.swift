@@ -9,6 +9,9 @@ struct EmailAlias: Identifiable, Codable, Equatable, Sendable {
     var email: String
     var status: EmailAliasStatus = .available
     var accountID: UUID? = nil
+    var isArchived: Bool? = nil
+
+    var isAvailable: Bool { status == .available && isArchived != true }
 }
 
 enum EmailChangePhase: String, Codable, Equatable, Sendable {
