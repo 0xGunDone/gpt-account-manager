@@ -50,7 +50,10 @@ enum AuthenticatorSettingsMenu {
       ];
       const setupNames = [
         'add authenticator app', 'add authentication app', 'set up authenticator app',
-        'добавить приложение для аутентификации', 'настроить приложение для аутентификации'
+        'use code from authenticator app', 'use a code from an authenticator app',
+        'use code from an authenticator app', 'use a code from your authenticator app',
+        'добавить приложение для аутентификации', 'настроить приложение для аутентификации',
+        'использовать код из приложения для аутентификации'
       ];
       const pending = document.__gptAMAuthenticatorActions;
       if (waiting && (pending?.token !== token || !pending.control.isConnected)) return 'ambiguous';

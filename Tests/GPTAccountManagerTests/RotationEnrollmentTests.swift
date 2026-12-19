@@ -8,7 +8,7 @@ import WebKit
 @Suite(.serialized)
 struct RotationEnrollmentTests {
     enum Start: CaseIterable {
-        case enabled, actionsMenu, savedKey, failedCheckpoint
+        case enabled, actionsMenu, removedActionsMenu, savedKey, failedCheckpoint
     }
 
     @Test(arguments: Start.allCases)
@@ -17,7 +17,9 @@ struct RotationEnrollmentTests {
         let oldSecret = "JBSWY3DPEHPK3PXP"
         let newSecret = "KRSXG5DSNFXGOIDB"
         let resuming = start == .savedKey
-        let session = try await fixture(secret: newSecret, resuming: resuming, usesActionsMenu: start == .actionsMenu)
+        let removed = start == .removedActionsMenu
+        let session = try await fixture(secret: newSecret, resuming: resuming,
+                                        usesActionsMenu: start == .actionsMenu || removed, startsRemoved: removed)
         let automation = ChatGPTAutomation(sessionManager: WebSessionManager(accountSessionFactory: { _ in session }))
         var account = AccountRecord(credential: .init(
             email: "owner@example.com", password: "fixture-password", totpSecret: oldSecret))
@@ -26,6 +28,7 @@ struct RotationEnrollmentTests {
             account.rotationStage = .pendingSecretCaptured
             account.pendingTOTPSecret = newSecret
         }
+        if removed { account.rotationStage = .removingOldMethod }
         var checkpoints: [RotationCheckpointEvent] = []
 
         _ = await automation.rotate2FA(account: account) { checkpoint in
@@ -47,6 +50,9 @@ struct RotationEnrollmentTests {
             #expect(checkpoints == [.removalStarted, .removalStarted, .oldMethodDisabled,
                                     .secretCaptured(newSecret), .setupConfirmed])
             #expect(actions == "open-menu,disable,remove,enable,intro,key,qr,code,skip-backup")
+        case .removedActionsMenu:
+            #expect(checkpoints == [.oldMethodDisabled, .secretCaptured(newSecret), .setupConfirmed])
+            #expect(actions == "enable,intro,key,qr,code,skip-backup")
         case .savedKey:
             #expect(checkpoints == [.setupConfirmed])
             #expect(actions == "key,qr,code,skip-backup")
@@ -134,21 +140,22 @@ struct RotationEnrollmentTests {
         #expect(try await session.evaluate("submissions") as? Int == 1)
     }
 
-    private func fixture(secret: String, resuming: Bool, usesActionsMenu: Bool = false) async throws -> BrowserSession {
+    private func fixture(secret: String, resuming: Bool, usesActionsMenu: Bool = false,
+                         startsRemoved: Bool = false) async throws -> BrowserSession {
         _ = NSApplication.shared
         let session = BrowserSession(dataStore: .nonPersistent()) { configuration in
             WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700), configuration: configuration)
         }
         session.webView.navigationDelegate = nil
         session.webView.loadHTMLString("""
-        <button id="toggle" role="switch" aria-label="Authenticator app" aria-checked="\(resuming ? "false" : "true")"
+        <button id="toggle" role="switch" aria-label="Authenticator app" aria-checked="\(resuming || startsRemoved ? "false" : "true")"
                 onclick="toggleAuthenticator()" \(usesActionsMenu ? "hidden" : "")>Authenticator app</button>
         <div \(usesActionsMenu ? "" : "hidden")>
           <span>Приложение для аутентификации</span>
-          <span id="enabled">Включено</span>
+          <span id="enabled" \(startsRemoved ? "hidden" : "")>Включено</span>
           <button id="actions" aria-label="Действия с приложением для аутентификации" aria-haspopup="menu"
-                  aria-expanded="false" aria-controls="authenticator-menu" onpointerdown="openActions(event)">…</button>
-          <button id="add" hidden onclick="toggleAuthenticator()">Добавить приложение для аутентификации</button>
+                  aria-expanded="false" aria-controls="authenticator-menu" onpointerdown="openActions(event)" \(startsRemoved ? "hidden" : "")>…</button>
+          <button id="add" \(startsRemoved ? "" : "hidden") onclick="toggleAuthenticator()">Использовать код из приложения для аутентификации</button>
         </div>
         <div id="authenticator-menu" role="menu" aria-labelledby="actions" hidden>
           <button role="menuitem" onclick="requestRemoval()">Удалить приложение для аутентификации</button>
