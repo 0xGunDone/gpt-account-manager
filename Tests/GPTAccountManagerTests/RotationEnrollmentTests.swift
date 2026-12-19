@@ -8,7 +8,7 @@ import WebKit
 @Suite(.serialized)
 struct RotationEnrollmentTests {
     enum Start: CaseIterable {
-        case enabled, savedKey, failedCheckpoint
+        case enabled, actionsMenu, savedKey, failedCheckpoint
     }
 
     @Test(arguments: Start.allCases)
@@ -17,7 +17,7 @@ struct RotationEnrollmentTests {
         let oldSecret = "JBSWY3DPEHPK3PXP"
         let newSecret = "KRSXG5DSNFXGOIDB"
         let resuming = start == .savedKey
-        let session = try await fixture(secret: newSecret, resuming: resuming)
+        let session = try await fixture(secret: newSecret, resuming: resuming, usesActionsMenu: start == .actionsMenu)
         let automation = ChatGPTAutomation(sessionManager: WebSessionManager(accountSessionFactory: { _ in session }))
         var account = AccountRecord(credential: .init(
             email: "owner@example.com", password: "fixture-password", totpSecret: oldSecret))
@@ -43,6 +43,10 @@ struct RotationEnrollmentTests {
             #expect(checkpoints == [.removalStarted, .removalStarted, .oldMethodDisabled,
                                     .secretCaptured(newSecret), .setupConfirmed])
             #expect(actions == "disable,remove,enable,intro,key,qr,code,skip-backup")
+        case .actionsMenu:
+            #expect(checkpoints == [.removalStarted, .removalStarted, .oldMethodDisabled,
+                                    .secretCaptured(newSecret), .setupConfirmed])
+            #expect(actions == "open-menu,disable,remove,enable,intro,key,qr,code,skip-backup")
         case .savedKey:
             #expect(checkpoints == [.setupConfirmed])
             #expect(actions == "key,qr,code,skip-backup")
@@ -130,7 +134,7 @@ struct RotationEnrollmentTests {
         #expect(try await session.evaluate("submissions") as? Int == 1)
     }
 
-    private func fixture(secret: String, resuming: Bool) async throws -> BrowserSession {
+    private func fixture(secret: String, resuming: Bool, usesActionsMenu: Bool = false) async throws -> BrowserSession {
         _ = NSApplication.shared
         let session = BrowserSession(dataStore: .nonPersistent()) { configuration in
             WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700), configuration: configuration)
@@ -138,10 +142,20 @@ struct RotationEnrollmentTests {
         session.webView.navigationDelegate = nil
         session.webView.loadHTMLString("""
         <button id="toggle" role="switch" aria-label="Authenticator app" aria-checked="\(resuming ? "false" : "true")"
-                onclick="toggleAuthenticator()">Authenticator app</button>
+                onclick="toggleAuthenticator()" \(usesActionsMenu ? "hidden" : "")>Authenticator app</button>
+        <div \(usesActionsMenu ? "" : "hidden")>
+          <span>Приложение для аутентификации</span>
+          <span id="enabled">Включено</span>
+          <button id="actions" aria-label="Действия с приложением для аутентификации" aria-haspopup="menu"
+                  aria-expanded="false" aria-controls="authenticator-menu" onpointerdown="openActions(event)">…</button>
+          <button id="add" hidden onclick="toggleAuthenticator()">Добавить приложение для аутентификации</button>
+        </div>
+        <div id="authenticator-menu" role="menu" aria-labelledby="actions" hidden>
+          <button role="menuitem" onclick="requestRemoval()">Удалить приложение для аутентификации</button>
+        </div>
         <section id="removal" role="dialog" hidden>
-          <h2>Remove authenticator app</h2>
-          <button onclick="actions.push('remove');hide('removal');el('toggle').setAttribute('aria-checked','false')">Remove</button>
+          <h2>\(usesActionsMenu ? "Удалить способ аутентификации?" : "Remove authenticator app")</h2>
+          <button onclick="actions.push('remove');hide('removal');showAuthenticator(false)">Remove</button>
         </section>
         <section id="intro" role="dialog" hidden>
           <h2>Настройка приложения для аутентификации</h2>
@@ -169,7 +183,7 @@ struct RotationEnrollmentTests {
           <h2>Authenticator app added</h2>
           <p>Set up text messages as a backup MFA method.</p>
           <button onclick="actions.push('add-backup')">Add backup method</button>
-          <button id="skip" hidden onclick="actions.push('skip-backup');hide('backup');el('toggle').setAttribute('aria-checked','true')">Not now</button>
+          <button id="skip" hidden onclick="actions.push('skip-backup');hide('backup');showAuthenticator(true)">Not now</button>
         </section>
         <script>
           const actions = [];
@@ -177,6 +191,26 @@ struct RotationEnrollmentTests {
           const hide = id => el(id).hidden = true;
           const show = id => el(id).hidden = false;
           window.fetch = async () => ({ok:true,json:async()=>({user:{email:'owner@example.com'}})});
+          function openActions(event) {
+            event.preventDefault();
+            actions.push('open-menu');
+            el('actions').setAttribute('aria-expanded', 'true');
+            setTimeout(() => show('authenticator-menu'), 120);
+          }
+          function requestRemoval() {
+            actions.push('disable');
+            hide('authenticator-menu');
+            el('actions').setAttribute('aria-expanded', 'false');
+            history.replaceState(null, '', '?action=disable&factor=totp&factor_id=fixture');
+            show('removal');
+          }
+          function showAuthenticator(enabled) {
+            el('toggle').setAttribute('aria-checked', String(enabled));
+            el('actions').hidden = !enabled;
+            el('enabled').hidden = !enabled;
+            el('add').hidden = enabled;
+            history.replaceState(null, '', '/settings/security');
+          }
           function toggleAuthenticator() {
             if (el('toggle').getAttribute('aria-checked') === 'true') {
               actions.push('disable');

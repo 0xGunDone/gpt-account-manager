@@ -3993,7 +3993,8 @@ final class ChatGPTAutomation: SubscriptionChecking, TwoFARotating, PasswordChan
         guard let raw = try await session.evaluate(script) as? String,
               let result = AuthenticatorSwitchResult(rawValue: raw)
         else { return .ambiguous }
-        return result
+        guard result == .notFound else { return result }
+        return try await AuthenticatorSettingsMenu.run(click: click, expectedState: expectedState, in: session)
     }
 
     static func logoutAllowsRotationCompletion(
